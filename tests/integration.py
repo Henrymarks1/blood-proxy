@@ -358,6 +358,54 @@ class Proxy(Harness):
                 received += len(data)
             sender.result()
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux accept queue behavior")
+    def test_disconnect_cancels_context_dial_before_upgrade(self):
+        self.origin.listen(0)
+        with socket.create_connection(self.origin.getsockname(), timeout=2):
+            self.send(f"GET http://dial.invalid:{self.port}/chat HTTP/1.1\r\n"
+                      "Connection: Upgrade\r\nUpgrade: tcp")
+            self.assertFalse(select.select([self.client], [], [], 0.1)[0])
+            self.client.close()
+            self.assertTrue(select.select([self.proc.stdout], [], [], 2)[0])
+
+    def test_fin_cancels_pending_upgrade(self):
+        self.send(f"GET http://127.0.0.1:{self.port}/chat HTTP/1.1\r\n"
+                  "Connection: Upgrade\r\nUpgrade: tcp")
+        with closing(self.origin.accept()[0]) as remote:
+            remote.settimeout(2)
+            read_until(remote, b"\r\n\r\n")
+            remote.sendall(b"HTTP/1.1 101 Switching Protocols\r\n")
+            self.client.shutdown(socket.SHUT_WR)
+            self.assertEqual(remote.recv(1), b"")
+
+    def test_queued_upgrade_data_before_fin_preserves_late_reply(self):
+        self.send(f"GET http://127.0.0.1:{self.port}/chat HTTP/1.1\r\n"
+                  "Connection: Upgrade\r\nUpgrade: tcp")
+        with closing(self.origin.accept()[0]) as remote:
+            remote.settimeout(2)
+            read_until(remote, b"\r\n\r\n")
+            self.client.sendall(b"early")
+            self.client.shutdown(socket.SHUT_WR)
+            self.assertFalse(select.select([remote], [], [], 0.1)[0])
+            remote.sendall(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
+            self.assertIn(b"101 ", read_until(self.client, b"\r\n\r\n"))
+            self.assertEqual(read_until(remote, b"never"), b"early")
+            remote.sendall(b"late")
+            self.assertEqual(read_until(self.client, b"late"), b"late")
+
+    def test_upgrade_opt_out_allows_fin_with_coalesced_bytes(self):
+        self.send(f"GET http://127.0.0.1:{self.port}/half-close HTTP/1.1\r\n"
+                  "Connection: Upgrade\r\nUpgrade: tcp", b"early")
+        self.client.shutdown(socket.SHUT_WR)
+        with closing(self.origin.accept()[0]) as remote:
+            remote.settimeout(2)
+            read_until(remote, b"\r\n\r\n")
+            remote.sendall(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
+            self.assertIn(b"101 ", read_until(self.client, b"\r\n\r\n"))
+            self.assertEqual(read_until(remote, b"never"), b"early")
+            remote.sendall(b"late")
+            self.assertEqual(read_until(self.client, b"late"), b"late")
+
     def test_upgrade(self):
         self.send(f"GET http://127.0.0.1:{self.port}/chat HTTP/1.1\r\n"
                   "Connection: keep-alive, Upgrade\r\nUpgrade: tcp", b"early")

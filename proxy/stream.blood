@@ -69,11 +69,56 @@ priv fn send_upload(client: std.os.Fd, upstream: std.os.Fd, incoming: Head) -> U
     result
 }
 
+priv fn start_stream(req: Request, ctx: Context, conn: str, upload: bool) -> std.os.Fd from {} needs { Transport, std.sys.Net } fails { std.sys.IoError } {
+    let fd = Transport.dial_with(dial_destination(req), ctx)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    if std.tasks.scope_cancelled() { fail std.sys.IoError { kind: .BrokenPipe, path: "" } }
+    if !upload { send_request(req, fd, req.path, conn)? }
+    move fd
+}
+
+priv fn open_stream(client: std.os.Fd, req: Request, ctx: Context, conn: str, upload: bool) -> std.os.Fd from {} needs { Transport, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
+    if !req.cancel_on_eof { return start_stream(req, ctx, conn, upload)? }
+    let p = std.sys.Poll.open()?
+    let wake = p.waker(std.sys.WAKE_TOKEN) catch {
+        std.sys.IoError { kind, path } => {
+            close_poll(mut p)
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    defer wake.release()
+    let shared = std.sync.Mutex.new(move p)
+    scope {
+        let token = std.tasks.scope_token()
+        let watcher = fork {
+            let closed = shared.with { mut poller => disconnected(client, mut poller, { => true }) ?? true }
+            if closed { token.cancel() }
+        }
+        let result: std.Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(start_stream(req, ctx, conn, upload)?)
+        } catch { std.sys.IoError { kind, path } => .Err(std.sys.IoError { kind, path }) }
+        wake.wake()
+        std.tasks.Task.join_ok(move watcher)
+        let poller = std.sync.Mutex.into_inner(move shared)
+        close_poll(mut poller)
+        match move result {
+            .Err(err) => fail err
+            .Ok(fd) => {
+                if token.is_cancelled() {
+                    std.sys.Net.close_quiet(move fd)
+                    fail std.sys.IoError { kind: .BrokenPipe, path: "" }
+                }
+                move fd
+            }
+        }
+    }
+}
+
 priv fn stream(client: std.os.Fd, req: Request, mut ctx: Context, mut ev: Event, mut early: std.bytes.Bytes, mut again: bool, incoming: Head, upload: bool, destination_headers: Vec<Header>) needs { Transport, Hooks, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
-    let upstream = Transport.dial_with(dial_destination(req), ctx)?
+    let conn = if req.upgrade.is_empty() { "Connection: close\r\n" } else { "Connection: Upgrade\r\nUpgrade: ${req.upgrade}\r\n" }
+    let upstream = open_stream(client, req, ctx, conn, upload)?
     defer std.sys.Net.close_quiet(move upstream)
     let uploaded = std.sync.Atomic.new<u32>(UPLOADED)
-    let conn = if req.upgrade.is_empty() { "Connection: close\r\n" } else { "Connection: Upgrade\r\nUpgrade: ${req.upgrade}\r\n" }
     if upload {
         if !req.body.is_empty() || !req.trailers.is_empty() { fail invalid() }
         let framing = conn.clone()
@@ -110,14 +155,13 @@ priv fn stream(client: std.os.Fd, req: Request, mut ctx: Context, mut ev: Event,
         ev.sent = result.sent
         early = result.pending
     } else {
-        send_request(req, upstream, req.path, conn)?
         ev.sent = req.body.len()
     }
     receive_response(client, upstream, req, mut ctx, mut ev, early, mut again, destination_headers, conn, uploaded)?
 }
 
 priv fn receive_response(client: std.os.Fd, upstream: std.os.Fd, req: Request, mut ctx: Context, mut ev: Event, early: std.bytes.Bytes, mut again: bool, destination_headers: Vec<Header>, conn: str, uploaded: std.sync.Atomic<u32>) needs { Hooks, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
-    let watch = req.cancel_on_eof && req.upgrade.is_empty()
+    let watch = req.cancel_on_eof
     let h = monitor<Head>(client, watch, { => uploaded.load(.Acquire) != UPLOADING }) {
         try { .Ok(final_head(upstream, req.preserve_header_case)?) }
         catch { std.sys.IoError { kind, path } => .Err(std.sys.IoError { kind, path }) }
