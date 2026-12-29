@@ -46,6 +46,19 @@ test "loopback recognizes mapped and expanded IPv6" {
     assert !is_local_host(Destination { host: "127.example.org", port: 80 })
 }
 
+test "header case preservation still removes connection-nominated fields" {
+    let head = parse("GET / HTTP/1.1\r\nConnection: x-hop\r\nX-Hop: drop\r\nX-Keep: yes", std.bytes.Bytes.new(), true)?
+    assert head.headers.len() == 1
+    assert head.headers[0].name == "X-Keep"
+    assert header(head.headers, "x-keep") == "yes"
+}
+
+test "context carries structured metadata" {
+    let ctx = Context { session: 8 }
+    ctx.metadata = std.json.Value.parse("{\"labels\":[\"a\",\"b\"]}")?
+    assert ctx.metadata.get("labels")?.len() == 2
+}
+
 test "request handlers see prior context and stop on synthetic response" {
     let req = sample()
     let ctx = Context { session: 9 }

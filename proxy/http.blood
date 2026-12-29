@@ -67,7 +67,7 @@ pub fn end_to_end(name: str) -> bool {
 
 pub fn response_from_transport(head: str, move data: std.bytes.Bytes, decoded: bool) -> Response fails { std.sys.IoError } {
     if !head.ends_with("\r\n\r\n") { fail invalid() }
-    let h = parse(head[0..head.len() - 4].clone(), std.bytes.Bytes.new())?
+    let h = parse(head[0..head.len() - 4].clone(), std.bytes.Bytes.new(), false)?
     let line = h.line.split(" ")
     if line.len() < 2 { fail invalid() }
     let status = std.num.parse_u16(line[1]) ?? 0
@@ -79,7 +79,7 @@ pub fn response_from_transport(head: str, move data: std.bytes.Bytes, decoded: b
     Response { status, headers, body: data, head_length: h.length }
 }
 
-priv fn parse(text: str, move rest: std.bytes.Bytes) -> Head fails { std.sys.IoError } {
+priv fn parse(text: str, move rest: std.bytes.Bytes, preserve_case: bool) -> Head fails { std.sys.IoError } {
     let lines = text.split("\r\n")
     let headers: Vec<Header> = []
     let skip: Vec<str> = []
@@ -150,11 +150,14 @@ priv fn parse(text: str, move rest: std.bytes.Bytes) -> Head fails { std.sys.IoE
                 skip.push(key)
             }
         }
-        if !reserved(name) { headers.push(Header { name, value }) }
+        if !reserved(name) {
+            let field = if preserve_case { raw[0..colon].clone() } else { name }
+            headers.push(Header { name: field, value })
+        }
     }
     let kept: Vec<Header> = []
     for h in headers {
-        if !skip.contains(h.name) { kept.push(h.clone()) }
+        if !skip.contains(std.text.ascii_lower_str(h.name)) { kept.push(h.clone()) }
     }
     if chunked && length is .Some(_) { fail invalid() }
     if !connection_upgrade { upgrade = "" }
@@ -162,10 +165,10 @@ priv fn parse(text: str, move rest: std.bytes.Bytes) -> Head fails { std.sys.IoE
         close: skip.contains("close"), keep_alive: skip.contains("keep-alive") }
 }
 
-priv fn final_head(fd: std.os.Fd) -> Head needs { std.sys.Net } fails { std.sys.IoError } {
+priv fn final_head(fd: std.os.Fd, preserve_case: bool) -> Head needs { std.sys.Net } fails { std.sys.IoError } {
     let pending = std.bytes.Bytes.new()
     for _i in 0..16 {
-        let h = read_head_from(fd, pending)?
+        let h = read_head_from(fd, pending, preserve_case)?
         let status = status_code(h)?
         if status >= 200 || status == 101 { return h }
         pending = h.rest
@@ -181,7 +184,7 @@ priv fn status_code(h: Head) -> u16 fails { std.sys.IoError } {
     code
 }
 
-priv fn read_head_from(fd: std.os.Fd, initial: std.bytes.Bytes) -> Head needs { std.sys.Net } fails { std.sys.IoError } {
+priv fn read_head_from(fd: std.os.Fd, initial: std.bytes.Bytes, preserve_case: bool) -> Head needs { std.sys.Net } fails { std.sys.IoError } {
     let buf = std.bytes.Bytes.new()
     buf.push_bytes(initial.view_of())
     let i: u64 = 3
@@ -193,7 +196,7 @@ priv fn read_head_from(fd: std.os.Fd, initial: std.bytes.Bytes) -> Head needs { 
                 if text.is_empty() { fail invalid() }
                 let rest = std.bytes.Bytes.new()
                 rest.push_bytes(buf.view_of()[i + 1..buf.len()])
-                return parse(text, move rest)?
+                return parse(text, move rest, preserve_case)?
             }
             i += 1
         }

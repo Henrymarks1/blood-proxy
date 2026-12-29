@@ -376,7 +376,9 @@ class Proxy(Harness):
     def test_dial_failure(self):
         self.origin.close()
         self.send(f"CONNECT 127.0.0.1:{self.port} HTTP/1.1")
-        self.assertIn(b"502 ", self.client.recv(1024))
+        reply = read_until(self.client, b"connection failed")
+        self.assertIn(b"502 ", reply)
+        self.assertTrue(reply.endswith(b"connection failed"))
 
     def test_response_hook_on_transport_failure(self):
         self.origin.close()

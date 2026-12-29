@@ -40,7 +40,7 @@ priv fn tunnel(client: std.os.Fd, upstream: std.os.Fd, early: std.bytes.Bytes, m
 }
 
 priv fn serve(client: std.os.Fd, mut ctx: Context, mut ev: Event, mut pending: std.bytes.Bytes, mut again: bool, options: Options) needs { std.tasks.Tasks, Hooks, Transport, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
-    let h = read_head_from(client, pending)?
+    let h = read_head_from(client, pending, options.preserve_header_case)?
     pending.clear()
     ctx.proxy_authorization = h.authorization.clone()
     let line = h.line.split(" ")
@@ -49,6 +49,7 @@ priv fn serve(client: std.os.Fd, mut ctx: Context, mut ev: Event, mut pending: s
         again = false
         let target = destination(line[1], true)?
         ctx.connect_target = .Some(target.clone())
+        ctx.connect_headers = h.headers.clone()
         let action = Hooks.connect(target, mut ctx).clone()
         ctx.proxy_authorization = ""
         match action {
@@ -69,7 +70,23 @@ priv fn serve(client: std.os.Fd, mut ctx: Context, mut ev: Event, mut pending: s
             .Accept => ()
         }
         ev.outcome = "upstream_error"
-        let upstream = Transport.dial(target)?
+        let upstream = Transport.dial(target) catch {
+            std.sys.IoError { kind, .. } => {
+                ctx.transport_error = .Some(kind)
+                if options.connection_error is .Some(handler) {
+                    let reply = handler(target, ctx).clone()
+                    if reply.status < 400 || reply.status > 599 { fail invalid() }
+                    let meta = fields(reply.headers, .Some(reply.body.len()), "Connection: close\r\n", [])
+                    ev.outcome = "write_error"
+                    std.sys.Net.send(client, std.bytes.of_str("${line[2]} ${reply.status} \r\n$meta"))?
+                    write_payload(client, reply.body, [])?
+                    ev.received = reply.body.len()
+                    ev.outcome = "upstream_error"
+                    return
+                }
+                fail invalid()
+            }
+        }
         defer std.sys.Net.close_quiet(move upstream)
         ev.outcome = "relay_error"
         std.sys.Net.send(client, std.bytes.of_str("${line[2]} 200 Connection Established\r\n\r\n"))?
@@ -95,6 +112,7 @@ priv fn serve(client: std.os.Fd, mut ctx: Context, mut ev: Event, mut pending: s
     }
     let req = request(line, h.headers)?
     req.keep_accept_encoding = options.keep_accept_encoding
+    req.preserve_header_case = options.preserve_header_case
     req.upgrade = h.upgrade.clone()
     req.declared_length = h.length
     again = again && !h.close && (line[2] == "HTTP/1.1" || h.keep_alive)

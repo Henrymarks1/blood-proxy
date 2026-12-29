@@ -87,7 +87,7 @@ priv fn send_request(req: Request, upstream: std.os.Fd, path: str, conn: str) ne
 
 priv fn exchange(req: Request, upstream: std.os.Fd, path: str) -> Response needs { std.sys.Net } fails { std.sys.IoError } {
     send_request(req, upstream, path, "Connection: close\r\n")?
-    let h = final_head(upstream)?
+    let h = final_head(upstream, req.preserve_header_case)?
     let status = status_code(h)?
     if status == 101 { fail invalid() }
     let pending = std.bytes.Bytes.new()

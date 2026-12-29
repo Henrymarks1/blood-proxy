@@ -9,6 +9,7 @@ pub struct Request {
     pub headers: Vec<Header>
     pub body: std.bytes.Bytes
     pub keep_accept_encoding: bool = false
+    pub preserve_header_case: bool = false
     pub trailers: Vec<Header> = []
     pub upgrade: str = ""
     pub stream_response: bool = false
@@ -27,7 +28,9 @@ pub enum ConnectAction { Accept, Reject, Redirect { target: Destination }, Hijac
 pub struct Context {
     pub session: u64
     pub user_data: str = ""
+    pub metadata: std.json.Value = .Null
     pub connect_target: Option<Destination> = .None
+    pub connect_headers: Vec<Header> = []
     pub proxy_authorization: str = ""
     pub transport_error: Option<std.sys.IoKind> = .None
     pub source_ip: str = ""
@@ -35,6 +38,8 @@ pub struct Context {
 pub struct Options {
     pub source_ip: str = ""
     pub keep_accept_encoding: bool = false
+    pub preserve_header_case: bool = false
+    pub connection_error: Option<fn(Destination, Context) -> Response> = .None
     pub max_requests: u64 = 0
     pub non_proxy: Option<fn(str, str, Context) -> Response> = .None
     pub stream_upload: Option<fn(Request) -> bool> = .None

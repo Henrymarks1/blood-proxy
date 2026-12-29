@@ -18,7 +18,7 @@ priv fn read_trailers(fd: std.os.Fd, mut wire: std.bytes.Bytes, start: u64, mut 
                 if pos == start { return [] }
                 let text = std.text.from_utf8_slice(wire.view_of()[start..pos - 2]) ?? ""
                 if text.is_empty() { fail invalid() }
-                let h = parse("trailers\r\n$text", std.bytes.Bytes.new())?
+                let h = parse("trailers\r\n$text", std.bytes.Bytes.new(), false)?
                 if h.headers.len() != text.split("\r\n").len() { fail invalid() }
                 return h.headers
             }
