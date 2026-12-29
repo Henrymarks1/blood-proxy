@@ -69,6 +69,13 @@ test "extended charset values follow encoding, precedence and numbered segments"
     assert charset(new_response(200, "text/plain; charset=ascii; name=a; name=b", "")) == ""
 }
 
+test "extended MIME decodes escapes per segment and validates UTF-8 after assembly" {
+    assert charset(new_response(200, "text/plain; charset*0*=UTF-8''%C3; charset*1*=%A9", "")) == "é"
+    assert charset(new_response(200, "text/plain; charset*0*=UTF-8''%E2; charset*2*=%AC; charset*1*=%82", "")) == "€"
+    assert charset(new_response(200, "text/plain; charset*0*=UTF-8''ab%; charset*1*=20cd", "")) == "20cd"
+    assert charset(new_response(200, "text/plain; charset*0*=UTF-8''%C3", "")) == ""
+}
+
 test "literal plus in URL paths is not form encoded" {
     let req = sample()
     req.path = "/a+b%20c?q=a+b"

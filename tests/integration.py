@@ -67,6 +67,8 @@ class Harness(unittest.TestCase):
             self.assertIn(b"tunnel sent=6 received=8", event)
         if self._testMethodName == "test_forward":
             self.assertIn(b"forwarded sent=4 received=3", event)
+        if self._testMethodName == "test_disconnect_cancels_stalled_stream_body":
+            self.assertIn(b"received=4 ", event)
 
 
 class Chained(Harness):
@@ -182,6 +184,78 @@ class Proxy(Harness):
             read_until(remote, b"\r\n\r\n")
             self.client.close()
             self.assertEqual(remote.recv(1), b"")
+
+    def test_half_close_opt_out_reads_full_response(self):
+        self.send(f"GET http://127.0.0.1:{self.port}/half-close HTTP/1.1")
+        self.client.shutdown(socket.SHUT_WR)
+        with closing(self.origin.accept()[0]) as remote:
+            remote.settimeout(2)
+            read_until(remote, b"\r\n\r\n")
+            remote.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone")
+            self.assertTrue(read_until(self.client, b"done").endswith(b"done"))
+
+    def test_half_close_cancels_stalled_stream_headers(self):
+        self.send(f"GET http://127.0.0.1:{self.port}/stream HTTP/1.1")
+        with closing(self.origin.accept()[0]) as remote:
+            remote.settimeout(2)
+            read_until(remote, b"\r\n\r\n")
+            remote.sendall(b"HTTP/1.1 200")
+            self.client.shutdown(socket.SHUT_WR)
+            self.assertEqual(remote.recv(1), b"")
+
+    def test_half_close_opt_out_preserves_stream_reply(self):
+        self.send(f"GET http://127.0.0.1:{self.port}/half-close HTTP/1.1\r\nAccept: text/event-stream")
+        self.client.shutdown(socket.SHUT_WR)
+        with closing(self.origin.accept()[0]) as remote:
+            remote.settimeout(2)
+            read_until(remote, b"\r\n\r\n")
+            remote.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+            self.assertIn(b"200 ", read_until(self.client, b"\r\n\r\n"))
+            remote.sendall(b"4\r\ndone\r\n0\r\n\r\n")
+            self.assertEqual(read_until(self.client, b"0\r\n\r\n"), b"4\r\ndone\r\n0\r\n\r\n")
+
+    def test_disconnect_cancels_stalled_stream_body(self):
+        self.send(f"GET http://127.0.0.1:{self.port}/stream HTTP/1.1")
+        with closing(self.origin.accept()[0]) as remote:
+            remote.settimeout(2)
+            read_until(remote, b"\r\n\r\n")
+            remote.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n8\r\npart")
+            self.assertTrue(read_until(self.client, b"part").endswith(b"part"))
+            self.client.close()
+            self.assertEqual(remote.recv(1), b"")
+
+    def test_disconnect_after_duplex_upload_cancels_waiting_read(self):
+        self.send(f"PUT http://127.0.0.1:{self.port}/upload HTTP/1.1\r\nContent-Length: 8", b"part")
+        with closing(self.origin.accept()[0]) as remote:
+            remote.settimeout(2)
+            self.assertTrue(read_until(remote, b"part").endswith(b"part"))
+            self.client.sendall(b"done")
+            self.assertEqual(read_until(remote, b"done"), b"done")
+            self.client.close()
+            self.assertEqual(remote.recv(1), b"")
+
+    def test_queued_next_request_before_fin_does_not_cancel_stream(self):
+        self.send(f"GET http://127.0.0.1:{self.port}/stream HTTP/1.1")
+        with closing(self.origin.accept()[0]) as remote:
+            remote.settimeout(2)
+            read_until(remote, b"\r\n\r\n")
+            remote.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n")
+            read_until(self.client, b"\r\n\r\n")
+            self.send("GET http://origin.invalid/blocked HTTP/1.1\r\nConnection: close")
+            self.client.shutdown(socket.SHUT_WR)
+            remote.sendall(b"done")
+            reply = read_until(self.client, b"blocked")
+            self.assertTrue(reply.startswith(b"doneHTTP/1.1 403 "))
+            self.assertIn(b"streamed ", self.proc.stdout.readline())
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux accept queue behavior")
+    def test_disconnect_cancels_pending_tcp_connect(self):
+        self.origin.listen(0)
+        with socket.create_connection(self.origin.getsockname(), timeout=2):
+            self.send(f"GET http://127.0.0.1:{self.port}/ HTTP/1.1")
+            self.assertFalse(select.select([self.client], [], [], 0.1)[0])
+            self.client.close()
+            self.assertTrue(select.select([self.proc.stdout], [], [], 2)[0])
 
     def test_disconnect_monitor_does_not_consume_pipelined_bytes(self):
         self.send(f"GET http://127.0.0.1:{self.port}/slow HTTP/1.1")

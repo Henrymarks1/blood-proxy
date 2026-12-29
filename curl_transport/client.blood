@@ -97,7 +97,8 @@ pub layer Client(move config: Config): proxy.Transport needs { Native, std.sys.N
         fetch(req, ctx.session, config)?
     }
     fn round_trip_with_client(req: proxy.Request, mut ctx: proxy.Context, client: std.os.Fd) -> proxy.Response fails { std.sys.IoError } {
-        transfer(req, ctx.session, config, client.borrow().raw_fd())?
+        let downstream = if req.cancel_on_eof { client.borrow().raw_fd() } else { -1 }
+        transfer(req, ctx.session, config, downstream)?
     }
     fn hijack(_client: std.os.Fd, _early: std.bytes.Bytes, _ctx: proxy.Context) fails { std.sys.IoError } {
         fail invalid()

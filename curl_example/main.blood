@@ -3,6 +3,7 @@ namespace curl_example
 priv layer Probe: proxy.Hooks needs { std.sys.Stdio } {
     fn request(mut req: proxy.Request, mut _ctx: proxy.Context) -> Option<proxy.Response> {
         if req.destination.host != "127.0.0.1" { return .Some(proxy.text_response(403, "loopback only")) }
+        if req.path == "/half-close" { req.cancel_on_eof = false }
         .None
     }
     fn response(_req: proxy.Request, mut _res: proxy.Response, mut ctx: proxy.Context) {

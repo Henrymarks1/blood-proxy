@@ -123,7 +123,7 @@ priv fn mime_token(s: str) -> bool {
     true
 }
 
-priv fn extended_value(value: str, first: bool) -> Option<str> {
+priv fn extended_value(value: str, first: bool) -> Option<Vec<u8>> {
     let start: u64 = 0
     if first {
         let split = value.find("'") ?? return .None
@@ -132,28 +132,30 @@ priv fn extended_value(value: str, first: bool) -> Option<str> {
         let language_end = value.find_from("'", split + 1) ?? return .None
         start = language_end + 1
     }
-    let decoded = ""
-    std.url.decode_segment(value[start..value.len()].clone(), mut decoded) catch { std.Malformed {} => return .None }
+    let decoded = std.enc.percent_decode_bytes(std.bytes.of_str(value)[start..value.len()]) ?? return .None
     .Some(decoded)
 }
 
 priv fn charset_value(params: Map<str, str>) -> str {
     let plain = params.get("charset") ?? ""
     if params.get_view("charset*") is .Some(single) {
-        return extended_value(single, true) ?? plain
+        if extended_value(single, true) is .Some(bytes) {
+            return std.text.from_utf8_slice(bytes) ?? plain
+        }
+        return plain
     }
-    let result = ""
+    let result = std.bytes.Bytes.new()
     let i: u64 = 0
     loop {
         let key = "charset*$i"
         if params.get_view(key) is .Some(part) {
-            result.push(part)
+            result.push_str(part)
         } else if params.get_view("$key*") is .Some(encoded) {
-            result.push(extended_value(encoded, i == 0) ?? "")
+            if extended_value(encoded, i == 0) is .Some(bytes) { result.push_bytes(bytes) }
         } else { break }
         i += 1
     }
-    if i == 0 { plain } else { result }
+    if i == 0 { plain } else { result.to_str() ?? "" }
 }
 
 pub fn charset(res: Response) -> str {

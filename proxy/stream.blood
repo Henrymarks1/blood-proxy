@@ -1,5 +1,9 @@
 namespace proxy
 
+priv const UPLOADING: u32 = 0
+priv const UPLOADED: u32 = 1
+priv const UPLOAD_FAILED: u32 = 2
+
 priv fn copy_exact(src: std.os.Fd, dst: std.os.Fd, mut buf: std.bytes.Bytes, size: u64, mut count: u64) needs { std.sys.Net } fails { std.sys.IoError } {
     let left = size
     while left > 0 {
@@ -68,7 +72,7 @@ priv fn send_upload(client: std.os.Fd, upstream: std.os.Fd, incoming: Head) -> U
 priv fn stream(client: std.os.Fd, req: Request, mut ctx: Context, mut ev: Event, mut early: std.bytes.Bytes, mut again: bool, incoming: Head, upload: bool, destination_headers: Vec<Header>) needs { Transport, Hooks, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
     let upstream = Transport.dial_with(dial_destination(req), ctx)?
     defer std.sys.Net.close_quiet(move upstream)
-    let uploaded = std.sync.Atomic.new<bool>(true)
+    let uploaded = std.sync.Atomic.new<u32>(UPLOADED)
     let conn = if req.upgrade.is_empty() { "Connection: close\r\n" } else { "Connection: Upgrade\r\nUpgrade: ${req.upgrade}\r\n" }
     if upload {
         if !req.body.is_empty() || !req.trailers.is_empty() { fail invalid() }
@@ -77,18 +81,18 @@ priv fn stream(client: std.os.Fd, req: Request, mut ctx: Context, mut ev: Event,
         send_head(req, upstream, req.path, framing, incoming.length)?
         if incoming.expect_continue { std.sys.Net.send(client, std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n"))? }
         if req.upgrade.is_empty() {
-            uploaded.store(false, .Release)
+            uploaded.store(UPLOADING, .Release)
             scope {
                 let task = fork {
                     let upload_result = send_upload(client, upstream, incoming)
-                    uploaded.store(!upload_result.failed, .Release)
+                    uploaded.store(if upload_result.failed { UPLOAD_FAILED } else { UPLOADED }, .Release)
                     upload_result
                 }
                 let failure: Option<std.sys.IoKind> = try {
                     receive_response(client, upstream, req, mut ctx, mut ev, early, mut again, destination_headers, conn, uploaded)?
                     .None
                 } catch { std.sys.IoError { kind, .. } => .Some(kind) }
-                if uploaded.load(.Acquire) || std.tasks.Task.is_finished(task) {
+                if uploaded.load(.Acquire) != UPLOADING || std.tasks.Task.is_finished(task) {
                     let result = std.tasks.Task.join_ok(move task)
                     ev.sent = result.sent
                     early = result.pending
@@ -112,9 +116,13 @@ priv fn stream(client: std.os.Fd, req: Request, mut ctx: Context, mut ev: Event,
     receive_response(client, upstream, req, mut ctx, mut ev, early, mut again, destination_headers, conn, uploaded)?
 }
 
-priv fn receive_response(client: std.os.Fd, upstream: std.os.Fd, req: Request, mut ctx: Context, mut ev: Event, early: std.bytes.Bytes, mut again: bool, destination_headers: Vec<Header>, conn: str, uploaded: std.sync.Atomic<bool>) needs { Hooks, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
-    let h = final_head(upstream, req.preserve_header_case)?
-    if !uploaded.load(.Acquire) { again = false }
+priv fn receive_response(client: std.os.Fd, upstream: std.os.Fd, req: Request, mut ctx: Context, mut ev: Event, early: std.bytes.Bytes, mut again: bool, destination_headers: Vec<Header>, conn: str, uploaded: std.sync.Atomic<u32>) needs { Hooks, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
+    let watch = req.cancel_on_eof && req.upgrade.is_empty()
+    let h = monitor<Head>(client, watch, { => uploaded.load(.Acquire) != UPLOADING }) {
+        try { .Ok(final_head(upstream, req.preserve_header_case)?) }
+        catch { std.sys.IoError { kind, path } => .Err(std.sys.IoError { kind, path }) }
+    }?
+    if uploaded.load(.Acquire) != UPLOADED { again = false }
     let status = status_code(h)?
     let res = Response { status, headers: h.headers.clone(), body: std.bytes.Bytes.new(), streaming: true, head_length: h.length }
     ev.outcome = "upstream_error"
@@ -148,23 +156,34 @@ priv fn receive_response(client: std.os.Fd, upstream: std.os.Fd, req: Request, m
     ev.outcome = "stream_error"
     std.sys.Net.send(client, std.bytes.of_str("HTTP/1.1 ${res.status} \r\n$meta"))?
     if !empty {
-        if h.chunked {
-            let extra = std.bytes.Bytes.new()
-            stream_chunks(upstream, client, h.rest, mut ev.received, mut extra)?
-        } else if h.length is .Some(n) {
-            let buf = h.rest.clone()
-            copy_exact(upstream, client, mut buf, n, mut ev.received)?
-        } else {
-            let buf = h.rest.clone()
-            loop {
-                if !buf.is_empty() {
-                    std.sys.Net.send(client, buf.view_of())?
-                    ev.received += buf.len()
-                    buf.clear()
-                }
-                if std.sys.Net.recv_upto(upstream, mut buf, 16384)? == 0 { break }
-            }
-        }
+        let progress = std.sync.Atomic.new<u64>(0)
+        defer { ev.received = progress.load(.Acquire) }
+        monitor<()>(client, watch, { => uploaded.load(.Acquire) != UPLOADING }) {
+            try { .Ok(stream_body(client, upstream, h, progress)?) }
+            catch { std.sys.IoError { kind, path } => .Err(std.sys.IoError { kind, path }) }
+        }?
     }
     ev.outcome = "streamed"
+}
+
+priv fn stream_body(client: std.os.Fd, upstream: std.os.Fd, h: Head, progress: std.sync.Atomic<u64>) needs { std.sys.Net } fails { std.sys.IoError } {
+    let received: u64 = 0
+    defer progress.store(received, .Release)
+    if h.chunked {
+        let extra = std.bytes.Bytes.new()
+        stream_chunks(upstream, client, h.rest, mut received, mut extra)?
+    } else if h.length is .Some(n) {
+        let buf = h.rest.clone()
+        copy_exact(upstream, client, mut buf, n, mut received)?
+    } else {
+        let buf = h.rest.clone()
+        loop {
+            if !buf.is_empty() {
+                std.sys.Net.send(client, buf.view_of())?
+                received += buf.len()
+                buf.clear()
+            }
+            if std.sys.Net.recv_upto(upstream, mut buf, 16384)? == 0 { break }
+        }
+    }
 }

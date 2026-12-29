@@ -146,7 +146,7 @@ class Transport(unittest.TestCase):
         self.fetch(mode="invalid-trailer", expected=1)
         self.assertEqual(self.server.connections, 0)
 
-    def proxy_client(self):
+    def proxy_client(self, path="/first"):
         proc = subprocess.Popen([sys.argv[1], "http", "127.0.0.1", str(self.port), "", "serve", "8000"],
                                 stdout=subprocess.PIPE)
         self.addCleanup(proc.stdout.close)
@@ -154,7 +154,7 @@ class Transport(unittest.TestCase):
         self.addCleanup(proc.terminate)
         client = socket.create_connection(("127.0.0.1", int(proc.stdout.readline())), timeout=4)
         self.addCleanup(client.close)
-        client.sendall(f"GET http://127.0.0.1:{self.port}/first HTTP/1.1\r\n\r\n".encode())
+        client.sendall(f"GET http://127.0.0.1:{self.port}{path} HTTP/1.1\r\n\r\n".encode())
         self.assertTrue(self.server.seen.wait(2))
         return proc, client
 
@@ -165,6 +165,18 @@ class Transport(unittest.TestCase):
         client.close()
         self.assertEqual(proc.wait(timeout=4), 0)
         self.assertEqual(proc.stdout.read(), b"error 42\n")
+
+    def test_half_close_opt_out_preserves_curl_reply(self):
+        self.server.pause = True
+        self.start()
+        proc, client = self.proxy_client("/half-close")
+        client.shutdown(socket.SHUT_WR)
+        self.server.release.set()
+        reply = bytearray()
+        while part := client.recv(4096):
+            reply.extend(part)
+        self.assertTrue(reply.endswith(b"\r\n\r\ndecoded"))
+        self.assertEqual(proc.wait(timeout=2), 0)
 
     def test_disconnect_monitor_leaves_next_request_intact(self):
         self.server.pause = True
