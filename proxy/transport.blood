@@ -37,8 +37,36 @@ priv fn body(fd: std.os.Fd, h: Head, unknown: bool) -> std.bytes.Bytes needs { s
 pub fn round_trip(req: Request) -> Response needs { std.sys.Net, std.sys.Dns } fails { std.sys.IoError } {
     let upstream = dial(req.destination)?
     defer std.sys.Net.close_quiet(move upstream)
+    exchange(req, upstream, req.path)?
+}
+
+pub fn round_trip_via(req: Request, parent: Destination) -> Response needs { std.sys.Net, std.sys.Dns } fails { std.sys.IoError } {
+    let upstream = dial(parent)?
+    defer std.sys.Net.close_quiet(move upstream)
+    exchange(req, upstream, "http://${authority(req.destination)}${req.path}")?
+}
+
+pub fn connect_via(target: Destination, parent: Destination) -> std.os.Fd from {} needs { std.sys.Net, std.sys.Dns } fails { std.sys.IoError } {
+    let fd = dial(parent)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    let name = if target.port == 80 { "${authority(target)}:80" } else { authority(target) }
+    std.sys.Net.send(fd, std.bytes.of_str("CONNECT $name HTTP/1.1\r\nHost: $name\r\n\r\n"))?
+    let buf = std.bytes.Bytes.new()
+    while buf.len() < 32768 {
+        if std.sys.Net.recv_upto(fd, mut buf, 1)? == 0 { fail invalid() }
+        let n = buf.len()
+        if n >= 4 && buf.byte(n - 4) == 13 && buf.byte(n - 3) == 10 && buf.byte(n - 2) == 13 && buf.byte(n - 1) == 10 {
+            let status = (buf.to_str() ?? "").split("\r\n")[0].split(" ")
+            if status.len() < 2 || (status[0] != "HTTP/1.1" && status[0] != "HTTP/1.0") || status[1] != "200" { fail invalid() }
+            return move fd
+        }
+    }
+    fail invalid()
+}
+
+priv fn exchange(req: Request, upstream: std.os.Fd, path: str) -> Response needs { std.sys.Net } fails { std.sys.IoError } {
     let host = authority(req.destination)
-    let head = "${req.method} ${req.path} HTTP/1.1\r\nHost: $host\r\n${fields(req.headers, .Some(req.body.len()))}"
+    let head = "${req.method} $path HTTP/1.1\r\nHost: $host\r\n${fields(req.headers, .Some(req.body.len()))}"
     std.sys.Net.send(upstream, std.bytes.of_str(head))?
     if !req.body.is_empty() { std.sys.Net.send(upstream, req.body.view_of())? }
     let h = read_head(upstream)?

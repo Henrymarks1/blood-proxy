@@ -4,7 +4,7 @@ Experimental Blood forward proxy library, inspired by [elazarl/goproxy](https://
 
 ## Run the example
 
-Use Blood 0.0.26 and Clang 18 (tested on Linux x86-64). From this workspace:
+Use Blood 0.0.26 and Clang 18 (tested on Linux x86-64). The integration suite also requires Python 3.10+ and OpenSSL 3 for an ephemeral loopback TLS origin. From this workspace:
 
 ```sh
 blood check
@@ -15,14 +15,16 @@ python3 tests/integration.py /tmp/blood-proxy
 /tmp/blood-proxy
 ```
 
-The example binds `127.0.0.1:8899`, adds request and response headers, synthesizes a 403 for `/blocked`, and only permits CONNECT to `127.0.0.1`. Try `curl -i -x http://127.0.0.1:8899 http://example.org/blocked` with proxy bypass disabled. Only run on a trusted machine: HTTP can access arbitrary destinations, including private networks.
+The example binds `127.0.0.1:8899`, adds request and response headers, synthesizes a 403 for `/blocked`, and permits CONNECT to `127.0.0.1`. It also demonstrates three test names: `alias.invalid` redirects to loopback, `echo.invalid` echoes early bytes and `challenge.invalid` sends a 407 challenge. Try `curl -i -x http://127.0.0.1:8899 http://example.org/blocked` with proxy bypass disabled. Only run on a trusted machine: HTTP can access arbitrary destinations, including private networks.
+
+An optional argument specifies a loopback HTTP parent proxy port. For instance, `/tmp/blood-proxy 9000` routes both HTTP and CONNECT through `127.0.0.1:9000`. The example `Routes` layer shows how to select `round_trip_via` and `connect_via` instead of direct connections. Never point the parent back at this proxy.
 
 ## Embed
 
 See [example/main.blood](example/main.blood) for a separate consumer. Add `proxy/` as a workspace member and use the dependency from [example/package.blood](example/package.blood). Provide a `proxy.Hooks` layer and `proxy.Direct` (or your own `proxy.Transport`). Call `proxy.handle(client, session_id)` on a borrowed connected socket, then close it. The caller owns listener, scheduling and session IDs.
 
 * `request` edits a plain HTTP request or returns a synthetic response to skip transport. `response` can edit either type of reply, including its binary body. `Context.user_data` carries application state between callbacks.
-* `connect` runs before DNS or dialing. Accept, redirect, reject, or take control via a custom transport's `hijack` (including any early bytes). Only select hijack if your transport implements it.
+* `connect` runs before DNS or dialing. Accept, redirect, reject, or take control via a custom transport's `hijack` (including any early bytes). Only select hijack if your transport implements it. `ProxyAuthHijack` sends the 407 status line first; the handler writes the remaining headers and body. Read `ctx.proxy_authorization` only in `request` or `connect`; the library clears it before transport and completion. Do not log it.
 * `complete` sees outcome, elapsed nanoseconds and payload bytes, excluding headers. HTTP counts the request body on round-trip success and the response body delivered to the client; CONNECT counts successfully relayed bytes in each direction.
 
 Use `on_request`, `on_response` and `on_connect` inside the respective hooks for ordered rule lists. See [executable examples](proxy/filters_tests.blood) and the [parity tracker](PARITY.md). Conditions within one rule are ANDed. Use ordinary Blood expressions for negation and OR. Stored handlers are non-capturing functions; use a layer for state or capabilities.

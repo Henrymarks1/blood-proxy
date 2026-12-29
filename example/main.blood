@@ -13,6 +13,9 @@ priv layer Demo: proxy.Hooks needs { std.sys.Stdio } {
     }
 
     fn connect(target: proxy.Destination, mut _ctx: proxy.Context) -> proxy.ConnectAction {
+        if target.host == "alias.invalid" { return .Redirect(proxy.Destination { host: "127.0.0.1", port: target.port }) }
+        if target.host == "challenge.invalid" { return .ProxyAuthHijack }
+        if target.host == "echo.invalid" { return .Hijack }
         if target.host == "127.0.0.1" { .Accept } else { .Reject }
     }
 
@@ -21,8 +24,37 @@ priv layer Demo: proxy.Hooks needs { std.sys.Stdio } {
     }
 }
 
+priv layer Routes: proxy.Transport needs { std.sys.Net, std.sys.Dns, std.sys.Env } {
+    fn dial(target: proxy.Destination) -> std.os.Fd fails { std.sys.IoError } {
+        if parent() is .Some(next) { return proxy.connect_via(target, next)? }
+        proxy.dial(target)?
+    }
+
+    fn round_trip(req: proxy.Request, mut _ctx: proxy.Context) -> proxy.Response fails { std.sys.IoError } {
+        if parent() is .Some(next) { return proxy.round_trip_via(req, next)? }
+        proxy.round_trip(req)?
+    }
+
+    fn hijack(client: std.os.Fd, early: std.bytes.Bytes, ctx: proxy.Context) fails { std.sys.IoError } {
+        if ctx.connect_target is .Some(target) {
+            if target.host == "challenge.invalid" {
+                std.sys.Net.send(client, std.bytes.of_str("Proxy-Authenticate: Basic realm=\"demo\"\r\nContent-Length: 0\r\n\r\n"))?
+                return
+            }
+        }
+        std.sys.Net.send(client, std.bytes.of_str("HTTP/1.1 200 OK\r\n\r\n"))?
+        if !early.is_empty() { std.sys.Net.send(client, early.view_of())? }
+    }
+}
+
+priv fn parent() -> Option<proxy.Destination> needs { std.sys.Env } {
+    let args = std.os.args()
+    if args.is_empty() { return .None }
+    .Some(proxy.Destination { host: "127.0.0.1", port: std.num.parse_u16(args[0]) ?? 0 })
+}
+
 pub fn main() fails { std.sys.IoError } {
-    provide { std.sys.Host, Demo, proxy.Direct } {
+    provide { std.sys.Host, Demo, Routes } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(8899), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let id: u64 = 0

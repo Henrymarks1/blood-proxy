@@ -6,6 +6,7 @@ priv struct Head {
     length: Option<u64>
     chunked: bool
     expect_continue: bool
+    authorization: str
     rest: std.bytes.Bytes
 }
 
@@ -63,6 +64,7 @@ priv fn parse(text: str, move rest: std.bytes.Bytes) -> Head fails { std.sys.IoE
     let length: Option<u64> = .None
     let chunked = false
     let expect_continue = false
+    let authorization = ""
     for i in 0..text.len() {
         let b = text.byte(i)
         if b == 127 || (b < 32 && b != 13 && b != 10 && b != 9) { fail invalid() }
@@ -80,6 +82,10 @@ priv fn parse(text: str, move rest: std.bytes.Bytes) -> Head fails { std.sys.IoE
         }
         let name = std.text.ascii_lower_str(raw[0..colon].clone())
         let value = raw[colon + 1..raw.len()].clone().trim()
+        if name == "proxy-authorization" {
+            if !authorization.is_empty() { fail invalid() }
+            authorization = value.clone()
+        }
         if name == "upgrade" { fail invalid() }
         if name == "expect" {
             if std.text.ascii_lower_str(value) != "100-continue" { fail invalid() }
@@ -108,7 +114,7 @@ priv fn parse(text: str, move rest: std.bytes.Bytes) -> Head fails { std.sys.IoE
         if !skip.contains(h.name) { kept.push(h.clone()) }
     }
     if chunked && length is .Some(_) { fail invalid() }
-    Head { line: lines[0].clone(), headers: kept, length, rest, chunked, expect_continue }
+    Head { line: lines[0].clone(), headers: kept, length, rest, chunked, expect_continue, authorization }
 }
 
 priv fn read_head(fd: std.os.Fd) -> Head needs { std.sys.Net } fails { std.sys.IoError } {

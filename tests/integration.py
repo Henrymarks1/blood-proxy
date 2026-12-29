@@ -1,5 +1,8 @@
 import socket
 import select
+import ssl
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
 import subprocess
 import sys
 import time
@@ -21,10 +24,12 @@ def read_until(sock, marker):
     return data
 
 
-class Proxy(unittest.TestCase):
+class Harness(unittest.TestCase):
+    args = []
+
     @classmethod
     def setUpClass(cls):
-        cls.proc = subprocess.Popen([sys.argv[1]], stdout=subprocess.PIPE, bufsize=0)
+        cls.proc = subprocess.Popen([sys.argv[1], *cls.args], stdout=subprocess.PIPE, bufsize=0)
         cls.addClassCleanup(cls.proc.wait)
         cls.addClassCleanup(cls.proc.terminate)
         for _ in range(100):
@@ -62,6 +67,76 @@ class Proxy(unittest.TestCase):
             self.assertIn(b"tunnel sent=6 received=8", event)
         if self._testMethodName == "test_forward":
             self.assertIn(b"forwarded sent=4 received=3", event)
+
+
+class Chained(Harness):
+    @classmethod
+    def setUpClass(cls):
+        cls.parent = socket.create_server(("127.0.0.1", 0))
+        cls.addClassCleanup(cls.parent.close)
+        cls.parent.settimeout(2)
+        cls.args = [str(cls.parent.getsockname()[1])]
+        super().setUpClass()
+
+    def test_parent_http(self):
+        self.send("GET http://origin.invalid/path HTTP/1.1")
+        with closing(self.parent.accept()[0]) as parent:
+            parent.settimeout(2)
+            self.assertIn(b"GET http://origin.invalid/path HTTP/1.1", read_until(parent, b"\r\n\r\n"))
+            parent.sendall(b"HTTP/1.1 204 No Content\r\n\r\n")
+            self.assertIn(b"204 ", self.client.recv(1024))
+
+    def test_parent_connect(self):
+        self.send("CONNECT 127.0.0.1:80 HTTP/1.1")
+        with closing(self.parent.accept()[0]) as parent:
+            parent.settimeout(2)
+            self.assertIn(b"CONNECT 127.0.0.1:80 HTTP/1.1", read_until(parent, b"\r\n\r\n"))
+            parent.sendall(b"HTTP/1.1 200 OK\r\n\r\nhello")
+            self.assertIn(b"200 ", read_until(self.client, b"hello"))
+            self.client.sendall(b"world")
+            self.assertEqual(read_until(parent, b"world"), b"world")
+
+
+class Proxy(Harness):
+    def test_auth_challenge(self):
+        self.send("CONNECT challenge.invalid:443 HTTP/1.1")
+        reply = read_until(self.client, b"\r\n\r\n")
+        self.assertTrue(reply.startswith(b"HTTP/1.1 407 "))
+        self.assertIn(b"Proxy-Authenticate: Basic", reply)
+
+    def test_hijack(self):
+        self.send("CONNECT echo.invalid:443 HTTP/1.1", b"hello")
+        self.assertEqual(read_until(self.client, b"hello"), b"HTTP/1.1 200 OK\r\n\r\nhello")
+
+    def test_redirect_tls(self):
+        with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(1) as pool:
+            key, cert = tmp + "/key.pem", tmp + "/cert.pem"
+            subprocess.run(["openssl", "req", "-x509", "-newkey", "ec",
+                            "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+                            "-subj", "/CN=alias.invalid", "-addext", "subjectAltName=DNS:alias.invalid",
+                            "-days", "1", "-keyout", key, "-out", cert], check=True, stderr=subprocess.PIPE)
+            server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            server.load_cert_chain(cert, key)
+
+            def origin():
+                remote, _ = self.origin.accept()
+                remote.settimeout(3)
+                with server.wrap_socket(remote, server_side=True) as tls:
+                    request = read_until(tls, b"\r\n\r\n")
+                    tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    return request
+
+            self.send(f"CONNECT alias.invalid:{self.port} HTTP/1.1")
+            self.assertIn(b"200 ", read_until(self.client, b"\r\n\r\n"))
+            result = pool.submit(origin)
+            context = ssl.create_default_context(cafile=cert)
+            with context.wrap_socket(self.client, server_hostname="alias.invalid") as tls:
+                request = b"GET / HTTP/1.1\r\nHost: alias.invalid\r\n\r\n"
+                tls.sendall(request)
+                reply = read_until(tls, b"\r\n\r\nok")
+                self.assertTrue(reply.endswith(b"ok"))
+                self.assertNotIn(b"X-Response-Hook", reply)
+            self.assertEqual(result.result(), request)
 
     def test_chunked_continue(self):
         self.send(f"POST http://localhost:{self.port}/ HTTP/1.1\r\n"

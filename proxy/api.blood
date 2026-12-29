@@ -15,8 +15,13 @@ pub struct Response {
     pub body: std.bytes.Bytes
     pub head_length: Option<u64> = .None
 }
-pub enum ConnectAction { Accept, Reject, Redirect { target: Destination }, Hijack }
-pub struct Context { pub session: u64, pub user_data: str = "" }
+pub enum ConnectAction { Accept, Reject, Redirect { target: Destination }, Hijack, ProxyAuthHijack }
+pub struct Context {
+    pub session: u64
+    pub user_data: str = ""
+    pub connect_target: Option<Destination> = .None
+    pub proxy_authorization: str = ""
+}
 pub struct Event {
     pub outcome: str = "invalid"
     pub sent: u64 = 0
