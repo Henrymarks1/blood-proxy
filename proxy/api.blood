@@ -38,6 +38,13 @@ pub struct Options {
     pub max_requests: u64 = 0
     pub non_proxy: Option<fn(str, str, Context) -> Response> = .None
     pub stream_upload: Option<fn(Request) -> bool> = .None
+    pub destination_headers: Vec<Header> = []
+}
+
+priv fn response_headers(destination: Vec<Header>, headers: Vec<Header>) -> Vec<Header> {
+    let combined = destination.clone()
+    for h in headers { combined.push(h.clone()) }
+    combined
 }
 pub struct Event {
     pub outcome: str = "invalid"

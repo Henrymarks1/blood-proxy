@@ -30,7 +30,7 @@ See [example/main.blood](example/main.blood) for a separate consumer. Add `proxy
 
 Use `on_request`, `on_response` and `on_connect` inside the respective hooks for ordered rule lists. See [executable examples](proxy/filters_tests.blood) and the [parity tracker](PARITY.md). Conditions within one rule are ANDed. Use ordinary Blood expressions for negation and OR. Stored handlers are non-capturing functions; use a layer for state or capabilities.
 
-`proxy.pattern` compiles a search expression with Blood's pinned first-party `regex` package for `url_matches` and `req_host_matches`. URL predicates use the decoded path without the query; forwarding preserves the original path. `serve_with` accepts `Options` for a request limit, Accept-Encoding behavior, a non-proxy callback and a source address. Set `source_ip` from the accepted socket, never from a client-supplied header. The example uses `std.os.peer_addr` on its IPv4 listener and serves `/health` locally. Only the example needs libc access; the library itself does not require FFI.
+`proxy.pattern` compiles a search expression with Blood's pinned first-party `regex` package for `url_matches` and `req_host_matches`. URL predicates use the decoded path without the query; forwarding preserves the original path. `serve_with` accepts `Options` for a request limit, Accept-Encoding behavior, a non-proxy callback and a source address. `destination_headers` prepends application response fields without discarding repeated origin fields. Set `source_ip` from the accepted socket, never from a client-supplied header. The example uses `std.os.peer_addr` on its IPv4 listener and serves `/health` locally. Only the example needs libc access; the library itself does not require FFI.
 
 ### Streaming and upgrades
 

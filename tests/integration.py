@@ -309,9 +309,11 @@ class Proxy(Harness):
             self.assertNotIn(b"secret", req)
             self.assertNotIn(b"private", req)
             self.assertNotIn(b"accept-encoding", req.lower())
-            remote.sendall(b"HTTP/1.1 201 Created\r\nContent-Length: 3\r\n\r\n\x00ok")
+            remote.sendall(b"HTTP/1.1 201 Created\r\nVia: 1.1 parent\r\nContent-Length: 3\r\n\r\n\x00ok")
             reply = read_until(self.client, b"\x00ok")
             self.assertIn(b"201 ", reply)
+            self.assertIn(b"Via: 1.1 blood-proxy", reply)
+            self.assertIn(b"via: 1.1 parent", reply)
             self.assertIn(b"X-Response-Hook: yes", reply)
             self.assertTrue(reply.endswith(b"\x00ok"))
 

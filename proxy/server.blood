@@ -111,7 +111,7 @@ priv fn serve(client: std.os.Fd, mut ctx: Context, mut ev: Event, mut pending: s
     ctx.proxy_authorization = ""
     if decision is .None && (upload || req.stream_response) && line[2] == "HTTP/1.1" {
         ev.outcome = "upstream_error"
-        stream(client, req, mut ctx, mut ev, mut pending, mut again, h, upload)?
+        stream(client, req, mut ctx, mut ev, mut pending, mut again, h, upload, options.destination_headers)?
         return
     }
     if upload || !h.upgrade.is_empty() { again = false }
@@ -139,7 +139,8 @@ priv fn serve(client: std.os.Fd, mut ctx: Context, mut ev: Event, mut pending: s
     if line[0] == "HEAD" && !empty && res.body.is_empty() { length = res.head_length }
     if empty || line[0] == "HEAD" || line[2] == "HTTP/1.0" { res.trailers.clear() }
     let conn = if again { "Connection: keep-alive\r\n" } else { "Connection: close\r\n" }
-    let wire = "${line[2]} ${res.status} \r\n${fields(res.headers, length, conn, res.trailers)}"
+    let headers = response_headers(options.destination_headers, res.headers)
+    let wire = "${line[2]} ${res.status} \r\n${fields(headers, length, conn, res.trailers)}"
     let outcome = ev.outcome.clone()
     ev.outcome = "write_error"
     std.sys.Net.send(client, std.bytes.of_str(wire))?

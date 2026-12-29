@@ -41,7 +41,7 @@ priv fn chunked_fields(announced: Vec<str>) -> str {
     framing
 }
 
-priv fn stream(client: std.os.Fd, req: Request, mut ctx: Context, mut ev: Event, mut early: std.bytes.Bytes, mut again: bool, incoming: Head, upload: bool) needs { Transport, Hooks, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+priv fn stream(client: std.os.Fd, req: Request, mut ctx: Context, mut ev: Event, mut early: std.bytes.Bytes, mut again: bool, incoming: Head, upload: bool, destination_headers: Vec<Header>) needs { Transport, Hooks, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     let upstream = Transport.dial(req.destination)?
     defer std.sys.Net.close_quiet(move upstream)
     let conn = if req.upgrade.is_empty() { "Connection: close\r\n" } else { "Connection: Upgrade\r\nUpgrade: ${req.upgrade}\r\n" }
@@ -67,10 +67,11 @@ priv fn stream(client: std.os.Fd, req: Request, mut ctx: Context, mut ev: Event,
     let status = status_code(h)?
     let res = Response { status, headers: h.headers.clone(), body: std.bytes.Bytes.new(), streaming: true, head_length: h.length }
     Hooks.response(req, mut res, mut ctx)
+    let headers = response_headers(destination_headers, res.headers)
     if status == 101 {
         if req.upgrade.is_empty() || std.text.ascii_lower_str(req.upgrade) != std.text.ascii_lower_str(h.upgrade) || res.status != 101 { fail invalid() }
         again = false
-        let meta = fields(res.headers, .None, conn, [])
+        let meta = fields(headers, .None, conn, [])
         ev.outcome = "relay_error"
         std.sys.Net.send(client, std.bytes.of_str("HTTP/1.1 101 Switching Protocols\r\n$meta"))?
         if !h.rest.is_empty() {
@@ -89,8 +90,9 @@ priv fn stream(client: std.os.Fd, req: Request, mut ctx: Context, mut ev: Event,
         framing.push(chunked_fields(h.announced))
     }
     let length = h.length
-    if empty && req.method != "HEAD" { length = .None }
-    let meta = fields(res.headers, length, framing, [])
+    if res.status == 204 || res.status == 304 { length = .None }
+    else if empty && req.method != "HEAD" { length = .Some(0) }
+    let meta = fields(headers, length, framing, [])
     ev.outcome = "stream_error"
     std.sys.Net.send(client, std.bytes.of_str("HTTP/1.1 ${res.status} \r\n$meta"))?
     if !empty {
