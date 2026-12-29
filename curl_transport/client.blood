@@ -27,6 +27,7 @@ priv fn c_string(value: str) -> std.ffi.CStr needs { std.mem.Arena } fails { std
 }
 
 pub fn fetch(req: proxy.Request, session: u64, config: Config) -> proxy.Response needs { Native } fails { std.sys.IoError } {
+    if req.dial_target is .Some(_) { fail invalid() }
     if config.h2_trailers && !config.https { fail invalid() }
     if !req.path.starts_with("/") || req.path.contains("#") || req.method.is_empty() || !req.trailers.is_empty() { fail invalid() }
     for i in 0..req.method.len() {

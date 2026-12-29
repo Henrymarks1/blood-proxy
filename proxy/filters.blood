@@ -5,8 +5,17 @@ pub fn authority(d: Destination) -> str {
     if d.port == 80 { host } else { "$host:${d.port}" }
 }
 
+pub fn request_authority(req: Request) -> str {
+    let original = destination(req.original_authority, false) catch { std.sys.IoError { .. } => return authority(req.destination) }
+    if original.host == req.destination.host && original.port == req.destination.port {
+        return req.original_authority.clone()
+    }
+    authority(req.destination)
+}
+
 priv fn match_path(req: Request) -> str {
     let raw = req.path.split("?")[0].clone()
+    if raw == "/" && req.original_path_empty { return "" }
     let path = ""
     std.url.decode_component(raw, mut path) catch { std.Malformed {} => return raw }
     path
@@ -21,11 +30,11 @@ pub fn pattern(expr: str) -> Pattern fails { std.Malformed } {
 
 pub fn url_matches(req: Request, re: Pattern) -> bool {
     let path = match_path(req)
-    regex.is_match(re.matcher, path) || regex.is_match(re.matcher, "${authority(req.destination)}$path")
+    regex.is_match(re.matcher, path) || regex.is_match(re.matcher, "${request_authority(req)}$path")
 }
 
 pub fn req_host_matches(req: Request, patterns: Vec<Pattern>) -> bool {
-    let host = authority(req.destination)
+    let host = request_authority(req)
     for p in patterns {
         if regex.is_match(p.matcher, host) { return true }
     }
@@ -33,7 +42,7 @@ pub fn req_host_matches(req: Request, patterns: Vec<Pattern>) -> bool {
 }
 
 pub fn req_host_is(req: Request, hosts: Vec<str>) -> bool {
-    hosts.contains(authority(req.destination))
+    hosts.contains(request_authority(req))
 }
 
 pub fn src_ip_is(ctx: Context, addresses: Vec<str>) -> bool {
@@ -42,12 +51,13 @@ pub fn src_ip_is(ctx: Context, addresses: Vec<str>) -> bool {
 
 pub fn url_is(req: Request, urls: Vec<str>) -> bool {
     let path = match_path(req)
-    urls.contains(path) || urls.contains("${authority(req.destination)}$path")
+    urls.contains(path) || urls.contains("${request_authority(req)}$path")
 }
 
 pub fn url_has_prefix(req: Request, prefix: str) -> bool {
     let path = match_path(req)
-    let full = "${authority(req.destination)}$path"
+    let relative = if path.starts_with("/") { path.clone() } else { "/$path" }
+    let full = "${request_authority(req)}$relative"
     path.starts_with(prefix) || full.starts_with(prefix) || "http://$full".starts_with(prefix)
 }
 
@@ -85,23 +95,77 @@ pub fn header(headers: Vec<Header>, name: str) -> str {
 }
 
 pub fn content_type_is(res: Response, types: Vec<str>) -> bool {
-    let parts = header(res.headers, "Content-Type").split(";")
-    types.contains(parts[0].trim())
+    let value = header(res.headers, "Content-Type")
+    for t in types {
+        if value == t || value.starts_with("$t;") { return true }
+    }
+    false
 }
 
 pub fn status_code_is(res: Response, codes: Vec<u16>) -> bool {
     codes.contains(res.status)
 }
 
+priv fn mime_special(b: u8) -> bool {
+    let specials = "()<>@,;:\\\"/[]?="
+    for i in 0..specials.len() {
+        if specials.byte(i) == b { return true }
+    }
+    false
+}
+
+priv fn mime_token(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 32 || b >= 127 || mime_special(b) { return false }
+    }
+    true
+}
+
 pub fn charset(res: Response) -> str {
-    let parts = header(res.headers, "Content-Type").split(";")
-    for i in 1..parts.len() {
-        let pair = parts[i].split("=")
-        if pair.len() == 2 && std.text.ascii_lower_str(pair[0].trim()) == "charset" {
-            return pair[1].trim().replace("\"", "")
+    let s = header(res.headers, "Content-Type")
+    let i = s.find(";") ?? s.len()
+    let media = s[0..i].trim().split("/")
+    if media.len() > 2 { return "" }
+    for part in media { if !mime_token(part) { return "" } }
+    let found: Option<str> = .None
+    while i < s.len() {
+        if s.byte(i) != ';' { return "" }
+        i += 1
+        let start = i
+        while i < s.len() && s.byte(i) != '=' { i += 1 }
+        let key = std.text.ascii_lower_str(s[start..i].trim())
+        if i == s.len() && key.is_empty() { break }
+        if i == s.len() || !mime_token(key) { return "" }
+        i += 1
+        while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == 9) { i += 1 }
+        let value = ""
+        if i < s.len() && s.byte(i) == '"' {
+            i += 1
+            let bytes = std.bytes.Bytes.new()
+            while i < s.len() && s.byte(i) != '"' {
+                if s.byte(i) == 13 || s.byte(i) == 10 { return "" }
+                if s.byte(i) == '\\' && i + 1 < s.len() && mime_special(s.byte(i + 1)) { i += 1 }
+                bytes.push_byte(s.byte(i))
+                i += 1
+            }
+            if i == s.len() { return "" }
+            value = bytes.to_str() ?? ""
+            i += 1
+            while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == 9) { i += 1 }
+        } else {
+            let begin = i
+            while i < s.len() && s.byte(i) != ';' { i += 1 }
+            value = s[begin..i].trim().clone()
+            if !mime_token(value) { return "" }
+        }
+        if key == "charset" {
+            if found is .Some(previous) { if previous != value { return "" } }
+            found = .Some(move value)
         }
     }
-    ""
+    found ?? ""
 }
 
 pub struct RequestRule {
@@ -110,6 +174,7 @@ pub struct RequestRule {
 }
 
 pub struct ResponseRule {
+    pub request_conditions: Vec<fn(Request, Context) -> bool> = []
     pub conditions: Vec<fn(Request, Response, Context) -> bool>
     pub run: fn(Request, mut Response, mut Context) -> ()
 }
@@ -136,6 +201,10 @@ pub fn on_request(rules: Vec<RequestRule>, mut req: Request, mut ctx: Context) -
 
 pub fn on_response(rules: Vec<ResponseRule>, req: Request, mut res: Response, mut ctx: Context) {
     for rule in rules {
+        let matches = for check in rule.request_conditions {
+            if !check(req, ctx) { break false }
+        } else { true }
+        if !matches { continue }
         let ok = for check in rule.conditions {
             if !check(req, res, ctx) {
                 break false

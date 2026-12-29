@@ -20,6 +20,57 @@ priv fn modify(_req: Request, mut res: Response, mut _ctx: Context) {
 
 priv fn reject(_target: Destination, mut _ctx: Context) -> ConnectAction { .Reject }
 
+test "URL conditions retain explicit default port and empty path until rewritten" {
+    let req = request(["GET", "http://Example.org:80?q=1", "HTTP/1.1"], [])?
+    assert req.path == "/?q=1"
+    assert req_host_is(req, ["Example.org:80"])
+    assert !req_host_is(req, ["example.org"])
+    assert req_host_matches(req, [pattern(":80$")?])
+    assert url_is(req, ["Example.org:80"])
+    assert url_is(req, [""])
+    assert !url_is(req, ["/"])
+    assert url_matches(req, pattern("^Example.org:80$")?)
+    assert url_has_prefix(req, "http://Example.org:80/")
+    assert !url_has_prefix(req, "/")
+    req.destination.host = "other.org"
+    req.path = "/new"
+    assert url_is(req, ["other.org/new"])
+    assert !req_host_is(req, ["Example.org:80"])
+}
+
+test "accepted text and content type conditions match literal parameter prefixes" {
+    let res = accepted_text("accepted")
+    assert res.status == 202
+    assert header(res.headers, "content-type") == "text/plain"
+    assert res.body.to_str()? == "accepted"
+    let typed = new_response(200, "text/plain; format=flowed; charset=utf-8", "")
+    assert content_type_is(typed, ["text/plain; format=flowed"])
+    assert !content_type_is(typed, ["text/plain; format=flow"])
+    assert !content_type_is(new_response(200, "text/plain ; charset=utf-8", ""), ["text/plain"])
+}
+
+test "charset honors MIME quoting and rejects malformed parameters" {
+    assert charset(new_response(200, "text/plain; name=\"x; charset=wrong;\"; CHARSET=\"UTF-8\"", "")) == "UTF-8"
+    assert charset(new_response(200, "text/plain; charset=\"a;b=c\"", "")) == "a;b=c"
+    assert charset(new_response(200, "text/plain; charset=utf-8; charset=utf-8", "")) == "utf-8"
+    assert charset(new_response(200, "text/plain; charset=utf-8; charset=ascii", "")) == ""
+    assert charset(new_response(200, "text/plain; charset=\"unterminated", "")) == ""
+    assert charset(new_response(200, "text/plain; charset=utf-8; broken", "")) == ""
+    assert charset(new_response(200, "bad type; charset=utf-8", "")) == ""
+}
+
+test "response rules reuse request conditions against current context" {
+    let req = sample()
+    let ctx = Context { session: 1 }
+    let res = accepted_text("ok")
+    let rule = RequestRule { conditions: [{ r, c => url_is(r, ["/page"]) && c.session == 1 }], run: mark }
+    let rules: Vec<ResponseRule> = [ResponseRule { request_conditions: rule.conditions.clone(), conditions: [], run: modify }]
+    on_response(rules, req, mut res, mut ctx)
+    ctx.session = 2
+    on_response(rules, req, mut res, mut ctx)
+    assert res.body.to_str()? == "ok!"
+}
+
 test "IPv6 literals keep brackets on the wire, not in the socket address" {
     let d = destination("[::1]:8443", true)?
     assert d.host == "::1"

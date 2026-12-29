@@ -37,16 +37,22 @@ priv fn body(fd: std.os.Fd, h: Head, unknown: bool, mut pending: std.bytes.Bytes
     data
 }
 
+pub fn dial_destination(req: Request) -> Destination {
+    if req.dial_target is .Some(target) { return target.clone() }
+    req.destination.clone()
+}
+
 pub fn round_trip(req: Request) -> Response needs { std.sys.Net, std.sys.Dns } fails { std.sys.IoError } {
-    let upstream = dial(req.destination)?
+    let upstream = dial(dial_destination(req))?
     defer std.sys.Net.close_quiet(move upstream)
     exchange(req, upstream, req.path)?
 }
 
 pub fn round_trip_via(req: Request, parent: Destination) -> Response needs { std.sys.Net, std.sys.Dns } fails { std.sys.IoError } {
+    if req.dial_target is .Some(_) { fail invalid() }
     let upstream = dial(parent)?
     defer std.sys.Net.close_quiet(move upstream)
-    exchange(req, upstream, "http://${authority(req.destination)}${req.path}")?
+    exchange(req, upstream, "http://${request_authority(req)}${req.path}")?
 }
 
 pub fn connect_via(target: Destination, parent: Destination) -> std.os.Fd from {} needs { std.sys.Net, std.sys.Dns } fails { std.sys.IoError } {
@@ -68,7 +74,7 @@ pub fn connect_via(target: Destination, parent: Destination) -> std.os.Fd from {
 }
 
 priv fn send_head(req: Request, upstream: std.os.Fd, path: str, conn: str, length: Option<u64>) needs { std.sys.Net } fails { std.sys.IoError } {
-    let host = authority(req.destination)
+    let host = request_authority(req)
     let headers: Vec<Header> = []
     for h in req.headers {
         if req.keep_accept_encoding || std.text.ascii_lower_str(h.name) != "accept-encoding" {

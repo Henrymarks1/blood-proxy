@@ -5,6 +5,9 @@ pub struct Header { pub name: str, pub value: str }
 pub struct Request {
     pub method: str
     pub destination: Destination
+    pub dial_target: Option<Destination> = .None
+    pub original_authority: str = ""
+    pub original_path_empty: bool = false
     pub path: str
     pub headers: Vec<Header>
     pub body: std.bytes.Bytes
@@ -75,6 +78,10 @@ pub service Transport {
 
 pub fn text_response(status: u16, text: str) -> Response {
     new_response(status, "text/plain; charset=utf-8", text)
+}
+
+pub fn accepted_text(text: str) -> Response {
+    new_response(202, "text/plain", text)
 }
 
 pub fn new_response(status: u16, content_type: str, text: str) -> Response {

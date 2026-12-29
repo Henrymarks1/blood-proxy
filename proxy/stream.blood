@@ -66,7 +66,7 @@ priv fn send_upload(client: std.os.Fd, upstream: std.os.Fd, incoming: Head) -> U
 }
 
 priv fn stream(client: std.os.Fd, req: Request, mut ctx: Context, mut ev: Event, mut early: std.bytes.Bytes, mut again: bool, incoming: Head, upload: bool, destination_headers: Vec<Header>) needs { Transport, Hooks, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
-    let upstream = Transport.dial(req.destination)?
+    let upstream = Transport.dial(dial_destination(req))?
     defer std.sys.Net.close_quiet(move upstream)
     let uploaded = std.sync.Atomic.new<bool>(true)
     let conn = if req.upgrade.is_empty() { "Connection: close\r\n" } else { "Connection: Upgrade\r\nUpgrade: ${req.upgrade}\r\n" }
@@ -84,10 +84,10 @@ priv fn stream(client: std.os.Fd, req: Request, mut ctx: Context, mut ev: Event,
                     uploaded.store(!upload_result.failed, .Release)
                     upload_result
                 }
-                let failed = try {
+                let failure: Option<std.sys.IoKind> = try {
                     receive_response(client, upstream, req, mut ctx, mut ev, early, mut again, destination_headers, conn, uploaded)?
-                    false
-                } catch { std.sys.IoError { .. } => true }
+                    .None
+                } catch { std.sys.IoError { kind, .. } => .Some(kind) }
                 if uploaded.load(.Acquire) || std.tasks.Task.is_finished(task) {
                     let result = std.tasks.Task.join_ok(move task)
                     ev.sent = result.sent
@@ -97,7 +97,7 @@ priv fn stream(client: std.os.Fd, req: Request, mut ctx: Context, mut ev: Event,
                     again = false
                     std.tasks.Task.cancel(move task)
                 }
-                if failed { fail invalid() }
+                if failure is .Some(kind) { fail std.sys.IoError { kind, path: "" } }
             }
             return
         }
@@ -117,6 +117,7 @@ priv fn receive_response(client: std.os.Fd, upstream: std.os.Fd, req: Request, m
     if !uploaded.load(.Acquire) { again = false }
     let status = status_code(h)?
     let res = Response { status, headers: h.headers.clone(), body: std.bytes.Bytes.new(), streaming: true, head_length: h.length }
+    ev.outcome = "upstream_error"
     Hooks.response(req, mut res, mut ctx)
     let headers = response_headers(destination_headers, res.headers)
     if status == 101 {

@@ -27,7 +27,7 @@ priv fn destination(authority: str, explicit: bool) -> Destination fails { std.s
         if addr.is_v4() { fail invalid() }
         let rest = authority[end + 1..authority.len()].clone()
         if rest.is_empty() && !explicit { return Destination { host, port: 80 } }
-        if !rest.starts_with(":") { fail invalid() }
+        if !rest.starts_with(":") || rest.starts_with(":+") { fail invalid() }
         let port = std.num.parse_u16(rest[1..rest.len()].clone()) ?? 0
         if port == 0 { fail invalid() }
         return Destination { host, port }
@@ -39,6 +39,7 @@ priv fn destination(authority: str, explicit: bool) -> Destination fails { std.s
         let b = host.byte(i)
         if !std.text.is_ascii_alnum(b) && b != '.' && b != '-' { fail invalid() }
     }
+    if parts.len() == 2 && parts[1].starts_with("+") { fail invalid() }
     let port: u16 = if parts.len() == 2 { std.num.parse_u16(parts[1]) ?? 0 } else { 80 }
     if port == 0 { fail invalid() }
     Destination { host, port }
@@ -50,9 +51,10 @@ priv fn request(line: Vec<str>, headers: Vec<Header>) -> Request fails { std.sys
     let end = url.find_from("/", 7) ?? url.len()
     let query = url.find_from("?", 7) ?? url.len()
     let cut = if query < end { query } else { end }
-    let dest = destination(url[7..cut].clone(), false)?
+    let original_authority = url[7..cut].clone()
+    let dest = destination(original_authority, false)?
     let path = if cut == query { "/${url[cut..url.len()]}" } else { "${url[cut..url.len()]}" }
-    Request { method: line[0].clone(), destination: dest, path, headers: headers.clone(), body: std.bytes.Bytes.new() }
+    Request { method: line[0].clone(), destination: dest, original_authority, original_path_empty: cut == query, path, headers: headers.clone(), body: std.bytes.Bytes.new() }
 }
 
 priv fn reserved(name: str) -> bool {

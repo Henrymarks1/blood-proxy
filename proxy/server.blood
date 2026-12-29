@@ -135,16 +135,25 @@ priv fn serve(client: std.os.Fd, mut ctx: Context, mut ev: Event, mut pending: s
     }
     let decision = Hooks.request(mut req, mut ctx)
     ctx.proxy_authorization = ""
-    if decision is .None && (upload || req.stream_response) && line[2] == "HTTP/1.1" {
-        ev.outcome = "upstream_error"
-        stream(client, req, mut ctx, mut ev, mut pending, mut again, h, upload, options.destination_headers)?
-        return
-    }
-    if upload || !h.upgrade.is_empty() { again = false }
     let res = match decision {
         .Some(reply) => {
             ev.outcome = "synthetic"
             reply
+        }
+        .None if (upload || req.stream_response) && line[2] == "HTTP/1.1" => {
+            ev.outcome = "waiting_for_headers"
+            try {
+                stream(client, req, mut ctx, mut ev, mut pending, mut again, h, upload, options.destination_headers)?
+                return
+            } catch {
+                std.sys.IoError { kind, path } => {
+                    if ev.outcome != "waiting_for_headers" { fail std.sys.IoError { kind, path } }
+                    again = false
+                    ev.outcome = "upstream_error"
+                    ctx.transport_error = .Some(kind)
+                    text_response(502, "Bad Gateway")
+                }
+            }
         }
         .None => {
             ev.outcome = "forwarded"
@@ -159,7 +168,13 @@ priv fn serve(client: std.os.Fd, mut ctx: Context, mut ev: Event, mut pending: s
             reply
         }
     }
+    if upload || !h.upgrade.is_empty() { again = false }
     Hooks.response(req, mut res, mut ctx)
+    if res.status < 200 || res.status > 599 {
+        again = false
+        ev.outcome = "upstream_error"
+        res = text_response(502, "Bad Gateway")
+    }
     let empty = res.status == 204 || res.status == 304
     let length: Option<u64> = if empty { .None } else { .Some(res.body.len()) }
     if line[0] == "HEAD" && !empty && res.body.is_empty() { length = res.head_length }
