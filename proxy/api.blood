@@ -12,6 +12,8 @@ pub struct Request {
     pub trailers: Vec<Header> = []
     pub upgrade: str = ""
     pub stream_response: bool = false
+    pub streaming_upload: bool = false
+    pub declared_length: Option<u64> = .None
 }
 pub struct Response {
     pub status: u16
@@ -35,6 +37,7 @@ pub struct Options {
     pub keep_accept_encoding: bool = false
     pub max_requests: u64 = 0
     pub non_proxy: Option<fn(str, str, Context) -> Response> = .None
+    pub stream_upload: Option<fn(Request) -> bool> = .None
 }
 pub struct Event {
     pub outcome: str = "invalid"

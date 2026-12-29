@@ -67,7 +67,7 @@ pub fn connect_via(target: Destination, parent: Destination) -> std.os.Fd from {
     fail invalid()
 }
 
-priv fn send_request(req: Request, upstream: std.os.Fd, path: str, conn: str) needs { std.sys.Net } fails { std.sys.IoError } {
+priv fn send_head(req: Request, upstream: std.os.Fd, path: str, conn: str, length: Option<u64>) needs { std.sys.Net } fails { std.sys.IoError } {
     let host = authority(req.destination)
     let headers: Vec<Header> = []
     for h in req.headers {
@@ -75,9 +75,13 @@ priv fn send_request(req: Request, upstream: std.os.Fd, path: str, conn: str) ne
             headers.push(h.clone())
         }
     }
-    let meta = fields(headers, .Some(req.body.len()), conn, req.trailers)
+    let meta = fields(headers, length, conn, req.trailers)
     let head = "${req.method} $path HTTP/1.1\r\nHost: $host\r\n$meta"
     std.sys.Net.send(upstream, std.bytes.of_str(head))?
+}
+
+priv fn send_request(req: Request, upstream: std.os.Fd, path: str, conn: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    send_head(req, upstream, path, conn, .Some(req.body.len()))?
     write_payload(upstream, req.body, req.trailers)?
 }
 

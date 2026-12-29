@@ -65,7 +65,12 @@ priv fn worker(listener: std.os.Fd, next: Option<proxy.Destination>, ids: std.sy
         loop {
             let client = std.sys.Net.accept(listener)?
             let peer = std.sys.Ipv4Addr.from_bits(std.os.peer_addr(client) ?? 0).text()
-            proxy.serve_with(client, ids, proxy.Options { source_ip: peer, max_requests: 100, non_proxy: .Some(local_page) })
+            proxy.serve_with(client, ids, proxy.Options {
+                source_ip: peer
+                max_requests: 100
+                non_proxy: .Some(local_page)
+                stream_upload: .Some({ req => req.path == "/upload" })
+            })
             std.sys.Net.close_quiet(move client)
         }
     }

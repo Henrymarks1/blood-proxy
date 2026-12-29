@@ -98,6 +98,34 @@ class Chained(Harness):
 
 
 class Proxy(Harness):
+    def test_stream_upload(self):
+        self.send(f"PUT http://127.0.0.1:{self.port}/upload HTTP/1.1\r\n"
+                  "Content-Length: 8\r\nExpect: 100-continue")
+        self.assertIn(b"100 Continue", read_until(self.client, b"\r\n\r\n"))
+        with closing(self.origin.accept()[0]) as remote:
+            remote.settimeout(2)
+            self.client.sendall(b"half")
+            head = read_until(remote, b"\r\n\r\nhalf")
+            self.assertIn(b"Content-Length: 8", head)
+            self.assertTrue(head.endswith(b"half"))
+            self.client.sendall(b"done")
+            self.assertEqual(read_until(remote, b"done"), b"done")
+            remote.sendall(b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n")
+            self.assertIn(b"201 ", read_until(self.client, b"\r\n\r\n"))
+
+    def test_stream_chunked_upload(self):
+        self.send(f"PUT http://127.0.0.1:{self.port}/upload HTTP/1.1\r\n"
+                  "Transfer-Encoding: chunked\r\nTrailer: X-End", b"3\r\nabc\r\n")
+        with closing(self.origin.accept()[0]) as remote:
+            remote.settimeout(2)
+            head = read_until(remote, b"\r\n\r\n3\r\nabc\r\n")
+            self.assertIn(b"Transfer-Encoding: chunked", head)
+            self.assertNotIn(b"Content-Length", head)
+            self.client.sendall(b"0\r\nX-End: done\r\n\r\n")
+            self.assertEqual(read_until(remote, b"\r\n\r\n"), b"0\r\nx-end: done\r\n\r\n")
+            remote.sendall(b"HTTP/1.1 204 No Content\r\n\r\n")
+            self.assertIn(b"204 ", read_until(self.client, b"\r\n\r\n"))
+
     def test_local_health(self):
         self.send("GET /health HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 192.0.2.1")
         response = read_until(self.client, b"healthy")
