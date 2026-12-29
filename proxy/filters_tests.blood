@@ -1,0 +1,63 @@
+namespace proxy
+
+priv fn sample() -> Request {
+    Request { method: "GET", destination: Destination { host: "localhost", port: 8080 },
+        path: "/page?q=1", headers: [], body: std.bytes.Bytes.new() }
+}
+
+priv fn mark(mut _req: Request, mut ctx: Context) -> Option<Response> {
+    ctx.user_data.push("x")
+    .None
+}
+
+priv fn stop(mut _req: Request, mut ctx: Context) -> Option<Response> {
+    .Some(text_response(401, ctx.user_data))
+}
+
+priv fn modify(_req: Request, mut res: Response, mut _ctx: Context) {
+    res.body.push_str("!")
+}
+
+priv fn reject(_target: Destination, mut _ctx: Context) -> ConnectAction { .Reject }
+
+test "request handlers see prior context and stop on synthetic response" {
+    let req = sample()
+    let ctx = Context { session: 9 }
+    let rules: Vec<RequestRule> = [
+        RequestRule { conditions: [], run: mark },
+        RequestRule { conditions: [{ r, _c => url_is(r, ["/page"]) }, { _r, c => c.session == 9 }], run: stop },
+        RequestRule { conditions: [], run: mark }
+    ]
+    let res = on_request(rules, mut req, mut ctx)
+    assert ctx.user_data == "x"
+    assert res is .Some(_)
+    if res is .Some(reply) {
+        assert reply.status == 401
+        assert reply.body.to_str()? == "x"
+    }
+}
+
+test "response rules combine request and response predicates in sequence" {
+    let req = sample()
+    let ctx = Context { session: 7 }
+    let res = text_response(200, "ok")
+    let rules: Vec<ResponseRule> = [
+        ResponseRule { conditions: [{ r, s, _c => url_has_prefix(r, "http://localhost:8080/p") && status_code_is(s, [200]) }], run: modify },
+        ResponseRule { conditions: [{ _r, s, _c => content_type_is(s, ["text/plain"]) }], run: modify },
+        ResponseRule { conditions: [{ _r, s, _c => status_code_is(s, [404]) }], run: modify }
+    ]
+    on_response(rules, req, mut res, mut ctx)
+    assert res.body.to_str()? == "ok!!"
+    assert charset(res) == "utf-8"
+}
+
+test "first matching CONNECT handler wins" {
+    let ctx = Context { session: 1 }
+    let rules: Vec<ConnectRule> = [
+        ConnectRule { conditions: [{ d, _c => dst_host_is(d, "LOCALHOST:8080") }], run: reject },
+        ConnectRule { conditions: [], run: { _d, mut _c => .Accept } }
+    ]
+    let req = sample()
+    assert is_local_host(req.destination)
+    assert on_connect(rules, req.destination, mut ctx) is .Reject
+}

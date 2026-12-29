@@ -32,8 +32,7 @@ priv fn body(fd: std.os.Fd, h: Head, unknown: bool) -> std.bytes.Bytes needs { s
 pub fn round_trip(req: Request) -> Response needs { std.sys.Net, std.sys.Dns } fails { std.sys.IoError } {
     let upstream = dial(req.destination)?
     defer std.sys.Net.close_quiet(move upstream)
-    let d = req.destination
-    let host = if d.port == 80 { d.host.clone() } else { "${d.host}:${d.port}" }
+    let host = authority(req.destination)
     let head = "${req.method} ${req.path} HTTP/1.1\r\nHost: $host\r\n${fields(req.headers, .Some(req.body.len()))}"
     std.sys.Net.send(upstream, std.bytes.of_str(head))?
     if !req.body.is_empty() { std.sys.Net.send(upstream, req.body.view_of())? }

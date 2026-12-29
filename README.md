@@ -8,6 +8,7 @@ Use Blood 0.0.26 and Clang 18 (tested on Linux x86-64). From this workspace:
 
 ```sh
 blood check
+blood test
 blood lint
 blood build example.main -o /tmp/blood-proxy
 python3 tests/integration.py /tmp/blood-proxy
@@ -23,5 +24,7 @@ See [example/main.blood](example/main.blood) for a separate consumer. Add `proxy
 * `request` edits a plain HTTP request or returns a synthetic response to skip transport. `response` can edit either type of reply, including its binary body. `Context.user_data` carries application state between callbacks.
 * `connect` runs before DNS or dialing. Accept, redirect, reject, or take control via a custom transport's `hijack` (including any early bytes). Only select hijack if your transport implements it.
 * `complete` sees outcome, elapsed nanoseconds and payload bytes, excluding headers. HTTP counts the request body on round-trip success and the response body delivered to the client; CONNECT counts successfully relayed bytes in each direction.
+
+Use `on_request`, `on_response` and `on_connect` inside the respective hooks for ordered rule lists. See [executable examples](proxy/filters_tests.blood) and the [parity tracker](PARITY.md). Conditions within one rule are ANDed. Use ordinary Blood expressions for negation and OR. Stored handlers are non-capturing functions; use a layer for state or capabilities.
 
 One transaction per connection, blocking I/O, serial example. Plain HTTP requires absolute-form `http://` URLs; use DNS names or IPv4. Limited header syntax and UTF-8, buffered bodies up to 8 MiB, no pipelining, upgrades, Expect or transfer coding. CONNECT requires an explicit port and has a 60-second read-idle limit. No authentication, HTTP read/write deadlines, DNS pinning or slow-client protection. Hooks and transports are trusted code: validate rewrites and do not interpolate untrusted text into headers.

@@ -1,0 +1,114 @@
+namespace proxy
+
+pub fn authority(d: Destination) -> str {
+    if d.port == 80 { d.host.clone() } else { "${d.host}:${d.port}" }
+}
+
+pub fn url_is(req: Request, urls: Vec<str>) -> bool {
+    let path = req.path.split("?")[0].clone()
+    urls.contains(path) || urls.contains("${authority(req.destination)}$path")
+}
+
+pub fn url_has_prefix(req: Request, prefix: str) -> bool {
+    let path = req.path.split("?")[0].clone()
+    let full = "${authority(req.destination)}$path"
+    path.starts_with(prefix) || full.starts_with(prefix) || "http://$full".starts_with(prefix)
+}
+
+pub fn dst_host_is(d: Destination, value: str) -> bool {
+    let host = std.text.ascii_lower_str(value)
+    host == d.host || host == "${d.host}:${d.port}"
+}
+
+pub fn is_local_host(d: Destination) -> bool {
+    if d.host == "localhost" { return true }
+    let _addr = std.sys.SocketAddr.parse_ip(d.host, d.port) catch { std.Malformed {} => return false }
+    d.host.starts_with("127.") || d.host == "::1"
+}
+
+pub fn header(headers: Vec<Header>, name: str) -> str {
+    let key = std.text.ascii_lower_str(name)
+    for h in headers {
+        if std.text.ascii_lower_str(h.name) == key { return h.value.clone() }
+    }
+    ""
+}
+
+pub fn content_type_is(res: Response, types: Vec<str>) -> bool {
+    let parts = header(res.headers, "Content-Type").split(";")
+    types.contains(parts[0].trim())
+}
+
+pub fn status_code_is(res: Response, codes: Vec<u16>) -> bool {
+    codes.contains(res.status)
+}
+
+pub fn charset(res: Response) -> str {
+    let parts = header(res.headers, "Content-Type").split(";")
+    for i in 1..parts.len() {
+        let pair = parts[i].split("=")
+        if pair.len() == 2 && std.text.ascii_lower_str(pair[0].trim()) == "charset" {
+            return pair[1].trim().replace("\"", "")
+        }
+    }
+    ""
+}
+
+pub struct RequestRule {
+    pub conditions: Vec<fn(Request, Context) -> bool>
+    pub run: fn(mut Request, mut Context) -> Option<Response>
+}
+
+pub struct ResponseRule {
+    pub conditions: Vec<fn(Request, Response, Context) -> bool>
+    pub run: fn(Request, mut Response, mut Context) -> ()
+}
+
+pub struct ConnectRule {
+    pub conditions: Vec<fn(Destination, Context) -> bool>
+    pub run: fn(Destination, mut Context) -> ConnectAction
+}
+
+pub fn on_request(rules: Vec<RequestRule>, mut req: Request, mut ctx: Context) -> Option<Response> {
+    for rule in rules {
+        let ok = for check in rule.conditions {
+            if !check(req, ctx) {
+                break false
+            }
+        } else { true }
+        if ok {
+            let run = rule.run
+            if run(mut req, mut ctx) is .Some(res) { return .Some(res.clone()) }
+        }
+    }
+    .None
+}
+
+pub fn on_response(rules: Vec<ResponseRule>, req: Request, mut res: Response, mut ctx: Context) {
+    for rule in rules {
+        let ok = for check in rule.conditions {
+            if !check(req, res, ctx) {
+                break false
+            }
+        } else { true }
+        if ok {
+            let run = rule.run
+            run(req, mut res, mut ctx)
+        }
+    }
+}
+
+pub fn on_connect(rules: Vec<ConnectRule>, target: Destination, mut ctx: Context) -> ConnectAction {
+    for rule in rules {
+        let ok = for check in rule.conditions {
+            if !check(target, ctx) {
+                break false
+            }
+        } else { true }
+        if ok {
+            let run = rule.run
+            return run(target, mut ctx).clone()
+        }
+    }
+    .Accept
+}
