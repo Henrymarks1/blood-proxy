@@ -39,6 +39,16 @@ priv fn tunnel(client: std.os.Fd, upstream: std.os.Fd, early: std.bytes.Bytes, m
     }
 }
 
+priv fn connect_failure(client: std.os.Fd, version: str, reply: Response, mut ev: Event, outcome: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    if reply.status < 400 || reply.status > 599 { fail invalid() }
+    let meta = fields(reply.headers, .Some(reply.body.len()), "Connection: close\r\n", [])
+    ev.outcome = "write_error"
+    std.sys.Net.send(client, std.bytes.of_str("$version ${reply.status} \r\n$meta"))?
+    write_payload(client, reply.body, [])?
+    ev.received = reply.body.len()
+    ev.outcome = outcome.clone()
+}
+
 priv fn serve(client: std.os.Fd, mut ctx: Context, mut ev: Event, mut pending: std.bytes.Bytes, mut again: bool, options: Options) needs { std.tasks.Tasks, Hooks, Transport, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     let h = read_head_from(client, pending, options.preserve_header_case)?
     pending.clear()
@@ -47,13 +57,17 @@ priv fn serve(client: std.os.Fd, mut ctx: Context, mut ev: Event, mut pending: s
     if line.len() != 3 || (line[2] != "HTTP/1.1" && line[2] != "HTTP/1.0") { fail invalid() }
     if line[0] == "CONNECT" {
         again = false
-        let target = destination(line[1], true)?
+        let target = destination(line[1], !options.allow_implicit_connect_port)?
         ctx.connect_target = .Some(target.clone())
         ctx.connect_headers = h.headers.clone()
         let action = Hooks.connect(target, mut ctx).clone()
         ctx.proxy_authorization = ""
         match action {
             .Reject => {
+                if ctx.reject_response is .Some(reply) {
+                    connect_failure(client, line[2], reply, mut ev, "denied")?
+                    return
+                }
                 ev.outcome = "denied"
                 std.sys.Net.send(client, std.bytes.of_str("${line[2]} 403 Forbidden\r\nContent-Length: 0\r\n\r\n"))?
                 return
@@ -75,13 +89,7 @@ priv fn serve(client: std.os.Fd, mut ctx: Context, mut ev: Event, mut pending: s
                 ctx.transport_error = .Some(kind)
                 if options.connection_error is .Some(handler) {
                     let reply = handler(target, ctx).clone()
-                    if reply.status < 400 || reply.status > 599 { fail invalid() }
-                    let meta = fields(reply.headers, .Some(reply.body.len()), "Connection: close\r\n", [])
-                    ev.outcome = "write_error"
-                    std.sys.Net.send(client, std.bytes.of_str("${line[2]} ${reply.status} \r\n$meta"))?
-                    write_payload(client, reply.body, [])?
-                    ev.received = reply.body.len()
-                    ev.outcome = "upstream_error"
+                    connect_failure(client, line[2], reply, mut ev, "upstream_error")?
                     return
                 }
                 fail invalid()

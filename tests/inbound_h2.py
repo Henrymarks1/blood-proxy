@@ -118,6 +118,13 @@ class Inbound(unittest.TestCase):
         self.origin.close()
         self.assertEqual(self.h2.status(self.h2.request(self.target)), "502")
 
+    def test_custom_denial_and_implicit_port(self):
+        stream = self.h2.request("denied.invalid")
+        self.h2.until(lambda: stream in self.h2.ended)
+        self.assertEqual(self.h2.status(stream), "403")
+        self.assertEqual(self.h2.bodies[stream], b"blocked port 80")
+        self.assertEqual(self.h2.headers[stream]["content-type"], "text/plain; charset=utf-8")
+
     def test_stream_reset_keeps_other_streams_alive(self):
         stream = self.h2.request(self.target)
         with closing(self.origin.accept()[0]) as origin:

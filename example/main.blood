@@ -13,7 +13,11 @@ priv layer Demo: proxy.Hooks needs { std.sys.Stdio } {
         res.headers.push(proxy.Header { name: "X-Response-Hook", value: ctx.user_data.clone() })
     }
 
-    fn connect(target: proxy.Destination, mut _ctx: proxy.Context) -> proxy.ConnectAction {
+    fn connect(target: proxy.Destination, mut ctx: proxy.Context) -> proxy.ConnectAction {
+        if target.host == "denied.invalid" {
+            ctx.reject_response = .Some(proxy.text_response(403, "blocked port ${target.port}"))
+            return .Reject
+        }
         if target.host == "alias.invalid" { return .Redirect(proxy.Destination { host: "127.0.0.1", port: target.port }) }
         if target.host == "challenge.invalid" { return .ProxyAuthHijack }
         if target.host == "echo.invalid" { return .Hijack }
@@ -68,6 +72,7 @@ priv fn worker(listener: std.os.Fd, next: Option<proxy.Destination>, ids: std.sy
             proxy.serve_with(client, ids, proxy.Options {
                 source_ip: peer
                 max_requests: 100
+                allow_implicit_connect_port: true
                 non_proxy: .Some(local_page)
                 connection_error: .Some({ _target, _ctx => proxy.text_response(502, "connection failed") })
                 destination_headers: [proxy.Header { name: "Via", value: "1.1 blood-proxy" }]

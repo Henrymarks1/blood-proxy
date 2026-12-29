@@ -31,6 +31,7 @@ pub struct Context {
     pub metadata: std.json.Value = .Null
     pub connect_target: Option<Destination> = .None
     pub connect_headers: Vec<Header> = []
+    pub reject_response: Option<Response> = .None
     pub proxy_authorization: str = ""
     pub transport_error: Option<std.sys.IoKind> = .None
     pub source_ip: str = ""
@@ -40,6 +41,7 @@ pub struct Options {
     pub keep_accept_encoding: bool = false
     pub preserve_header_case: bool = false
     pub connection_error: Option<fn(Destination, Context) -> Response> = .None
+    pub allow_implicit_connect_port: bool = false
     pub max_requests: u64 = 0
     pub non_proxy: Option<fn(str, str, Context) -> Response> = .None
     pub stream_upload: Option<fn(Request) -> bool> = .None
