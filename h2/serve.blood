@@ -1,0 +1,21 @@
+namespace proxy_h2
+
+pub struct Config {
+    pub certificate_chain: str
+    pub private_key: str
+    pub loopback_port: u16
+}
+
+pub shareable extern service Native {
+    fn serve(fd: i32, port: u16, cert: std.ffi.CStr, key: std.ffi.CStr) -> i32 = "bp_h2_serve"
+}
+
+pub fn serve(client: std.os.Fd, config: Config) needs { Native } fails { std.sys.IoError, std.Malformed } {
+    if config.loopback_port == 0 { fail std.sys.IoError { kind: .Invalid, path: "" } }
+    let result = provide { std.mem.Arena } {
+        let cert = std.ffi.CStr.from_str(config.certificate_chain)?
+        let key = std.ffi.CStr.from_str(config.private_key)?
+        Native.serve(client.borrow().raw_fd(), config.loopback_port, cert, key)
+    }
+    if result != 0 { fail std.sys.IoError { kind: .Other(result), path: "" } }
+}

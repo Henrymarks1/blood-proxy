@@ -1,0 +1,22 @@
+namespace h2_example
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host, proxy_h2.Native } {
+        let args = std.os.args()
+        if args.len() != 3 { return 2 }
+        let config = proxy_h2.Config {
+            certificate_chain: args[0].clone()
+            private_key: args[1].clone()
+            loopback_port: std.num.parse_u16(args[2]) ?? 0
+        }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        std.sys.Stdio.write_out("$port\n")?
+        loop {
+            let client = std.sys.Net.accept(listener)?
+            defer std.sys.Net.close_quiet(move client)
+            proxy_h2.serve(client, config)?
+        }
+    }
+}

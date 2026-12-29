@@ -2,6 +2,8 @@
 
 Experimental Blood forward proxy library, inspired by [elazarl/goproxy](https://github.com/elazarl/goproxy). Not production ready. No embedded keys or trust roots. CONNECT relays opaque bytes by default; it does not decrypt TLS. An [optional native transport](curl_transport/README.md) supports pooled outbound HTTP, verified HTTPS, HTTP/2 negotiation, cancellation and decompression.
 
+For explicit HTTP/2 clients, the [optional inbound adapter](h2/README.md) accepts TLS for the proxy's own hostname and routes multiplexed streams through your loopback Blood proxy. It leaves CONNECT payloads opaque.
+
 ## Run the example
 
 Use Blood 0.0.26 and Clang 18 (tested on Linux x86-64). The integration suite also requires Python 3.10+ and OpenSSL 3 for an ephemeral loopback TLS origin. From this workspace:

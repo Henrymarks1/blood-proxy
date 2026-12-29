@@ -1,0 +1,5 @@
+Package {
+    name: "h2_example"
+    entry: "h2_example.main"
+    deps: [Dep { name: "proxy_h2", allow_ffi: true }]
+}

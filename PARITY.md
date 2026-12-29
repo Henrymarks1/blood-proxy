@@ -13,7 +13,8 @@ Reference: [elazarl/goproxy at fd0c145](https://github.com/elazarl/goproxy/tree/
 | `HandleConnect`, `AlwaysReject`, `HijackConnect` | `on_connect`, `ConnectRule`, `ConnectAction`, transport hijack callback. `test_deny`, `test_early_and_half_close`, `test_auth_challenge`, `test_hijack`, `test_redirect_tls` | 407 challenge only, no built-in authentication or retries |
 | `RemoveProxyHeaders`, HTTP framing | connection-token stripping, repeated fields, length, chunked and EOF framing, pipelining and trailers; `test_forward`, `test_head`, `test_chunked_continue`, `test_reject_ambiguous_length`, `test_trailers`, `test_pipeline_after_body` | Upstream interim responses consumed, not forwarded |
 | SSE, `101 Switching Protocols`, WebSocket relay | Opt-in HTTP/1.1 `stream_response`, early bytes, half-close, validation; `test_stream_headers_before_body`, `test_stream_large`, `test_upgrade`, `test_bad_upgrade` | Streaming uses `Transport.dial`, not a custom buffered round trip; header hook only |
-| `AlwaysMitm`, `TLSConfigFromCA`, `CertStorage`, HTTP/2 | Verified outbound HTTPS and HTTP/2 through libcurl. CONNECT is opaque. | No TLS interception, certificate issuance or inbound HTTP/2. No shared CA keys. |
+| HTTP/2 proxy, `TestConnectAcceptProxyOverHTTP2`, `TestHTTP2ConnectFailure` | [Inbound adapter](h2/README.md) with caller-managed proxy TLS and multiplexed CONNECT, POST, policy failure and stream reset tests. Verified outbound HTTPS and HTTP/2 through libcurl. | Requires a dedicated loopback HTTP/1.x backend. No original peer IP, h2c, extended CONNECT or trailers on this path |
+| `AlwaysMitm`, `TLSConfigFromCA`, `CertStorage` | CONNECT is opaque. | No interception, certificate issuance or shared CA keys |
 
 Scope: the root library first. Optional extensions and examples are not included in this matrix.
 

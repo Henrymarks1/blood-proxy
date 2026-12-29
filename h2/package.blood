@@ -1,0 +1,8 @@
+Package {
+    name: "proxy_h2"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: ["bp_h2_serve"]
+        linux: Link { c_sources: ["session.c"], libs: ["nghttp2", "event_openssl", "event", "ssl", "crypto"] }
+    }
+}
