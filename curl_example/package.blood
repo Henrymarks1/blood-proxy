@@ -1,0 +1,8 @@
+Package {
+    name: "curl_example"
+    entry: "curl_example.main"
+    deps: [
+        Dep { name: "proxy", caps: [.Clock, .Net, .Scheduler] }
+        Dep { name: "curl_transport", allow_ffi: true, caps: [.Clock, .Net, .Scheduler] }
+    ]
+}

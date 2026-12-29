@@ -1,6 +1,6 @@
 # blood-proxy
 
-Experimental Blood forward proxy library, inspired by [elazarl/goproxy](https://github.com/elazarl/goproxy). Not production ready. No embedded keys or trust roots. CONNECT relays opaque bytes by default; it does not decrypt TLS.
+Experimental Blood forward proxy library, inspired by [elazarl/goproxy](https://github.com/elazarl/goproxy). Not production ready. No embedded keys or trust roots. CONNECT relays opaque bytes by default; it does not decrypt TLS. An [optional native transport](curl_transport/README.md) supports pooled outbound HTTP, verified HTTPS, HTTP/2 negotiation, cancellation and decompression.
 
 ## Run the example
 

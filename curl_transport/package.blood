@@ -1,0 +1,9 @@
+Package {
+    name: "curl_transport"
+    version: "0.1.0"
+    deps: [Dep { name: "proxy", caps: [.Clock, .Net, .Scheduler] }]
+    ffi: Ffi {
+        symbols: ["bp_fetch", "bp_cancel"]
+        linux: Link { c_sources: ["bridge.c"], libs: ["curl", "pthread"] }
+    }
+}

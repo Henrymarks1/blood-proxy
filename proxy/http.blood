@@ -61,6 +61,24 @@ priv fn reserved(name: str) -> bool {
     names.contains(name)
 }
 
+pub fn end_to_end(name: str) -> bool {
+    !reserved(std.text.ascii_lower_str(name))
+}
+
+pub fn response_from_transport(head: str, move data: std.bytes.Bytes, decoded: bool) -> Response fails { std.sys.IoError } {
+    if !head.ends_with("\r\n\r\n") { fail invalid() }
+    let h = parse(head[0..head.len() - 4].clone(), std.bytes.Bytes.new())?
+    let line = h.line.split(" ")
+    if line.len() < 2 { fail invalid() }
+    let status = std.num.parse_u16(line[1]) ?? 0
+    if status < 200 || status > 599 { fail invalid() }
+    let headers: Vec<Header> = []
+    for field in h.headers {
+        if !decoded || field.name != "content-encoding" { headers.push(field.clone()) }
+    }
+    Response { status, headers, body: data, head_length: h.length }
+}
+
 priv fn parse(text: str, move rest: std.bytes.Bytes) -> Head fails { std.sys.IoError } {
     let lines = text.split("\r\n")
     let headers: Vec<Header> = []

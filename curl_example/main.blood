@@ -1,0 +1,57 @@
+namespace curl_example
+
+priv fn cancel_later() -> bool needs { std.sys.Clock, curl_transport.Native } {
+    std.sys.Clock.sleep(std.time.Duration { ns: 150000000 })
+    curl_transport.cancel(1)
+}
+
+priv fn wait_for_cancel(req: proxy.Request, config: curl_transport.Config) -> bool needs { curl_transport.Native } {
+    let _reply = curl_transport.fetch(req, 1, config) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .Other(code) { return code == 42 }
+            return false
+        }
+    }
+    false
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, curl_transport.Native, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() != 6 { return 2 }
+        if args[0] != "http" && args[0] != "https" { return 2 }
+        let config = curl_transport.Config {
+            https: args[0] == "https"
+            ca_file: args[3].clone()
+            environment_proxy: args[4] == "env"
+            timeout_ms: std.num.parse_u64(args[5]) ?? 0
+        }
+        let req = proxy.Request {
+            method: "GET"
+            destination: proxy.Destination { host: args[1].clone(), port: std.num.parse_u16(args[2]) ?? 0 }
+            path: "/probe"
+            headers: []
+            body: std.bytes.Bytes.new()
+        }
+        if args[4] == "cancel" {
+            let (cancelled, sent) = all { wait_for_cancel(req, config), cancel_later() }
+            if cancelled && sent { return 4 }
+            return 5
+        }
+        provide { curl_transport.Client(move config) } {
+            for id in 1..3 {
+                let ctx = proxy.Context { session: id }
+                let reply = proxy.Transport.round_trip(req, mut ctx) catch {
+                    std.sys.IoError { kind, .. } => {
+                        if kind is .TimedOut { return 3 }
+                        return 1
+                    }
+                }
+                let text = reply.body.to_str() ?? ""
+                let encoding = proxy.header(reply.headers, "Content-Encoding")
+                std.sys.Stdio.write_out("${reply.status}:$encoding:$text\n")?
+            }
+        }
+        0
+    }
+}

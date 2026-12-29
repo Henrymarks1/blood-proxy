@@ -1,0 +1,20 @@
+# Optional outbound transport
+
+`curl_transport` implements the buffered `proxy.Transport` interface with libcurl. It is separate from `proxy.Direct`; the default example does not link libcurl. Tested with Blood 0.0.26, Linux x86-64, libcurl 8.5.0 (OpenSSL and nghttp2). Use an up-to-date vendor build with HTTP/2 support and development headers (`libcurl4-openssl-dev` on Ubuntu). The binding uses libcurl 7.85+ APIs.
+
+```sh
+blood pkg fetch
+blood build curl_example.main -o /tmp/proxy-curl
+python3 tests/curl_transport.py /tmp/proxy-curl
+```
+
+Tests use Python, OpenSSL and Go's standard-library HTTP/2 server. Certificates are temporary. The command-line consumer makes two requests to `/probe`; it takes scheme, host, port, CA file (empty for system roots), mode (`direct`, `env`, `cancel`) and deadline in milliseconds.
+
+## Using the adapter
+
+Add `curl_transport` as a workspace member and declare the explicit `allow_ffi` grant shown in [curl_example/package.blood](../curl_example/package.blood). Provide `curl_transport.Native` and `curl_transport.Client(move config)` as in [the consumer](../curl_example/main.blood). Alternatively call `curl_transport.fetch(req, session, config)` directly. The adapter is for an application that explicitly selects the origin scheme and port; it does **not** decrypt CONNECT or automatically change port 80 to 443.
+
+- `Config {}` selects HTTPS with peer and hostname verification and a 30-second deadline. `ca_file` selects a trusted PEM file. `https: false` explicitly selects HTTP. No redirects are followed. HTTP/2 is negotiated on TLS when supported by the installed libcurl.
+- `environment_proxy` defaults to false. Enabling it opts into libcurl's environment semantics (`http_proxy`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` and lower-case variants; uppercase HTTP_PROXY is intentionally ignored). Only opt in when the process environment is trusted.
+- Each native thread retains up to 16 connections; individual requests reset libcurl options before reuse. There is no cross-thread pooling. Use one trust policy per worker. `cancel(session)` asks active transfers with that ID to stop on the next libcurl progress callback. Allocate process-unique IDs. Cancellation is cooperative and can take roughly a second when idle. `timeout_ms` must be 1–3600000. Timeout becomes `IoKind.TimedOut`; other libcurl failures use `IoKind.Other` with the numeric CURLcode, including 42 for cancellation.
+- Unless the request preserves Accept-Encoding, is HEAD or contains Range, libcurl negotiates and decodes gzip/deflate. Buffered output limits: 32 KiB of final headers and 8 MiB of decoded body. No request trailers or streamed response trailers. For streaming, upgrades and CONNECT use a dedicated raw transport: the adapter refuses raw dialing when HTTPS or environment proxying is enabled to avoid silently bypassing those choices.
