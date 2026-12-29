@@ -7,12 +7,36 @@
 #include <event2/util.h>
 #include <nghttp2/nghttp2.h>
 #include <openssl/ssl.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
 enum { MAX_STREAMS = 32, HEAD_LIMIT = 32768, BODY_LIMIT = 8388608 };
 static const struct timeval idle = {60, 0};
+
+int32_t bp_h2_peer(int32_t fd, unsigned char *out, size_t capacity) {
+    struct sockaddr_storage peer = {0};
+    socklen_t len = sizeof(peer);
+    if (getpeername(fd, (struct sockaddr *)&peer, &len)) return -1;
+    char text[INET6_ADDRSTRLEN];
+    uint32_t scope = 0;
+    if (peer.ss_family == AF_INET && len >= sizeof(struct sockaddr_in)) {
+        const struct sockaddr_in *v4 = (const struct sockaddr_in *)&peer;
+        if (!inet_ntop(AF_INET, &v4->sin_addr, text, sizeof(text))) return -1;
+    } else if (peer.ss_family == AF_INET6 && len >= sizeof(struct sockaddr_in6)) {
+        const struct sockaddr_in6 *v6 = (const struct sockaddr_in6 *)&peer;
+        if (IN6_IS_ADDR_V4MAPPED(&v6->sin6_addr)) {
+            if (!inet_ntop(AF_INET, v6->sin6_addr.s6_addr + 12, text, sizeof(text))) return -1;
+        } else {
+            if (!inet_ntop(AF_INET6, &v6->sin6_addr, text, sizeof(text))) return -1;
+            scope = v6->sin6_scope_id;
+        }
+    } else return -1;
+    int n = scope ? snprintf((char *)out, capacity, "%s%%%u", text, scope)
+                  : snprintf((char *)out, capacity, "%s", text);
+    return n > 0 && (size_t)n < capacity ? n : -1;
+}
 
 struct connection {
     struct event_base *base;
@@ -124,6 +148,8 @@ static int header(nghttp2_session *session, const nghttp2_frame *frame,
     const char *name = (const char *)key, *v = (const char *)value;
     if (memchr(v, 0, vn) || memchr(v, '\r', vn) || memchr(v, '\n', vn))
         return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+    if (!strcmp(name, "forwarded") || !strcmp(name, "x-forwarded-for") || !strcmp(name, "x-real-ip"))
+        return 0;
     if (s->trailers) {
         if (forbidden_trailer(name)) return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
         return evbuffer_add_printf(s->trailers, "%s: %s\r\n", name, v) < 0 ? NGHTTP2_ERR_CALLBACK_FAILURE : 0;

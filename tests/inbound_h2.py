@@ -14,10 +14,10 @@ import h2.events
 
 
 class Session:
-    def __init__(self, port, cert):
+    def __init__(self, port, cert, source="127.0.0.1"):
         tls = ssl.create_default_context(cafile=cert)
         tls.set_alpn_protocols(["h2"])
-        tcp = socket.create_connection(("127.0.0.1", port), timeout=4)
+        tcp = socket.create_connection(("127.0.0.1", port), timeout=4, source_address=(source, 0))
         self.sock = tls.wrap_socket(tcp, server_hostname="localhost")
         if self.sock.selected_alpn_protocol() != "h2":
             raise RuntimeError("HTTP/2 not negotiated")
@@ -34,12 +34,13 @@ class Session:
     def flush(self):
         self.sock.sendall(self.conn.data_to_send())
 
-    def request(self, target, method="CONNECT", path="/", body=b"", trailers=None):
+    def request(self, target, method="CONNECT", path="/", body=b"", trailers=None, extra_headers=()):
         stream = self.conn.get_next_available_stream_id()
         self.bodies[stream] = bytearray()
         headers = [(":method", method), (":authority", target)]
         if method != "CONNECT":
             headers.extend([(":scheme", "http"), (":path", path)])
+        headers.extend(extra_headers)
         self.conn.send_headers(stream, headers, end_stream=method != "CONNECT" and not body and not trailers)
         if body:
             self.conn.send_data(stream, body, end_stream=method != "CONNECT" and not trailers)
@@ -113,6 +114,31 @@ class Inbound(unittest.TestCase):
         self.origin.settimeout(0.15)
         with self.assertRaises(socket.timeout):
             self.origin.accept()
+
+    def test_admission_rejects_before_tls_and_keeps_listening(self):
+        self.h2.sock.close()
+        with self.assertRaises((ssl.SSLEOFError, ConnectionResetError, BrokenPipeError)):
+            Session(self.port, self.cert, source="127.0.0.2")
+        allowed = Session(self.port, self.cert, source="127.0.0.1")
+        self.addCleanup(allowed.sock.close)
+        self.assertEqual(allowed.status(allowed.request("example.invalid", "GET", "/blocked")), "403")
+
+    def test_forwarded_headers_do_not_set_peer(self):
+        spoofed = [("forwarded", "for=127.0.0.2"), ("x-forwarded-for", "127.0.0.2"),
+                   ("x-real-ip", "127.0.0.2"), ("x-test-control", "kept")]
+        stream = self.h2.request(self.target, "GET", extra_headers=spoofed)
+        with closing(self.origin.accept()[0]) as origin:
+            origin.settimeout(3)
+            data = b""
+            while b"\r\n\r\n" not in data:
+                part = origin.recv(8192)
+                self.assertTrue(part)
+                data += part
+            self.assertIn(b"x-test-control: kept", data.lower())
+            for key in (b"forwarded:", b"x-forwarded-for:", b"x-real-ip:", b"127.0.0.2"):
+                self.assertNotIn(key, data.lower())
+            origin.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            self.assertEqual(self.h2.status(stream), "200")
 
     def test_connect_failure(self):
         self.origin.close()

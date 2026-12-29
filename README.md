@@ -2,7 +2,7 @@
 
 Experimental Blood forward proxy library, inspired by [elazarl/goproxy](https://github.com/elazarl/goproxy). Not production ready. No embedded keys or trust roots. CONNECT relays opaque bytes by default; it does not decrypt TLS. An [optional native transport](curl_transport/README.md) supports pooled outbound HTTP, verified HTTPS, HTTP/2 negotiation, cancellation and decompression.
 
-For explicit HTTP/2 clients, the [optional inbound adapter](h2/README.md) accepts TLS for the proxy's own hostname and routes multiplexed streams through your loopback Blood proxy. It leaves CONNECT payloads opaque.
+For explicit HTTP/2 clients, the [optional inbound adapter](h2/README.md) accepts TLS for the proxy's own hostname and routes multiplexed streams through your loopback Blood proxy. It leaves CONNECT payloads opaque. Use [`Config.admit`](h2/README.md#peer-identity-and-filtering) for client-IP checks before TLS; backend hooks see the adapter’s loopback IP.
 
 ## Run the example
 

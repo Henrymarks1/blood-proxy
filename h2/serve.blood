@@ -4,14 +4,30 @@ pub struct Config {
     pub certificate_chain: str
     pub private_key: str
     pub loopback_port: u16
+    pub admit: Option<fn(str) -> bool> = .None
 }
 
 pub shareable extern service Native {
+    fn peer(fd: i32, mut out: [u8]) -> i32 = "bp_h2_peer"
     fn serve(fd: i32, port: u16, cert: std.ffi.CStr, key: std.ffi.CStr) -> i32 = "bp_h2_serve"
+}
+
+pub fn peer_ip(client: std.os.Fd) -> str needs { Native } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.zeroed(64)
+    let n = Native.peer(client.borrow().raw_fd(), mut buf.slice_mut(0, 64))
+    if n <= 0 || n >= 64 { fail std.sys.IoError { kind: .Denied, path: "" } }
+    buf.truncate(n.to_u64())
+    buf.to_str() catch { std.Malformed { .. } => fail std.sys.IoError { kind: .Denied, path: "" } }
 }
 
 pub fn serve(client: std.os.Fd, config: Config) needs { Native } fails { std.sys.IoError, std.Malformed } {
     if config.loopback_port == 0 { fail std.sys.IoError { kind: .Invalid, path: "" } }
+    let peer = peer_ip(client)?
+    let allowed = match config.admit {
+        .Some(check) => check(peer)
+        .None => peer == "127.0.0.1" || peer == "::1"
+    }
+    if !allowed { fail std.sys.IoError { kind: .Denied, path: "" } }
     let result = provide { std.mem.Arena } {
         let cert = std.ffi.CStr.from_str(config.certificate_chain)?
         let key = std.ffi.CStr.from_str(config.private_key)?

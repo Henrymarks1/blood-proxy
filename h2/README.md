@@ -8,7 +8,9 @@ Each stream connects to an **application-selected loopback Blood HTTP proxy**. I
 
 ### Peer identity and filtering
 
-**Never use a backend loopback match as proof that the original client is local.** `ctx.source_ip` and `src_ip_is` see the adapter’s loopback socket, not the HTTP/2 peer. Apply network access checks on the accepted client socket **before** `proxy_h2.serve`, and keep a dedicated restricted backend with the same destination policy for all adapter clients. Neither `Forwarded` nor `X-Forwarded-For` is an authenticated identity. The adapter does not inject an original-IP header. The demo's `/health` callback is for direct origin-form requests, not a client authentication example.
+`proxy_h2.serve` checks `Config.admit` once on the accepted TCP socket, **before TLS, HTTP/2 or any backend connection**. It uses `getpeername`, not request headers. The default accepts only `127.0.0.1` and `::1`; a supplied predicate replaces that default. For example, `admit: .Some({ peer => peer == "127.0.0.1" })`. IPv4-mapped IPv6 peers become dotted IPv4. IPv6 addresses include the numeric scope ID when present. A denied or unknown peer fails with `std.sys.IoError` of kind `.Denied`. Close that socket and continue accepting, as in the example. Call `proxy_h2.peer_ip(client)` directly if the embedding application needs to inspect the kernel peer.
+
+**Never use a backend loopback match as proof that the original client is local.** `ctx.source_ip` and `src_ip_is` see the adapter’s loopback socket, not the HTTP/2 peer. Keep a dedicated restricted backend with the same destination policy for all admitted clients. The adapter strips `Forwarded`, `X-Forwarded-For` and `X-Real-IP` from headers and trailers and does not inject a replacement. If another proxy connects to the adapter, only its socket address is visible; this is not end-user authentication. All streams on one accepted socket share the admission decision.
 
 ### Framing
 

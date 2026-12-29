@@ -8,6 +8,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
             certificate_chain: args[0].clone()
             private_key: args[1].clone()
             loopback_port: std.num.parse_u16(args[2]) ?? 0
+            admit: .Some({ peer => peer == "127.0.0.1" })
         }
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
@@ -16,7 +17,11 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
         loop {
             let client = std.sys.Net.accept(listener)?
             defer std.sys.Net.close_quiet(move client)
-            proxy_h2.serve(client, config)?
+            proxy_h2.serve(client, config) catch {
+                std.sys.IoError { kind: .Denied, .. } => continue
+                std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+                std.Malformed { at } => fail std.Malformed { at }
+            }
         }
     }
 }
