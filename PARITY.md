@@ -4,9 +4,9 @@ Reference: [elazarl/goproxy at fd0c145](https://github.com/elazarl/goproxy/tree/
 
 | Upstream surface | Blood equivalent and evidence | Open differences |
 |---|---|---|
-| `ProxyHttpServer`, `ServeHTTP`, `ProxyCtx` | `handle`, `Hooks`, `Context`, `Event`; integration example | Caller supplies session and sockets. No concurrent server, arbitrary user data, cancellation, nonproxy handler or full server options |
-| `OnRequest`, `Do`, `DoFunc`, `NewResponse`, `TextResponse` | `on_request`, `RequestRule`, `Response`, `text_response`; `filters_tests` short circuit and integration `test_short_circuit` | Buffered, fixed-size; no streaming bodies |
-| `OnResponse`, `HandleBytes`, `Charset` | `on_response`, `ResponseRule`, mutable body and `charset`; `filters_tests` | No Go reader/closer semantics or response hook on transport failure |
+| `ProxyHttpServer`, `ServeHTTP`, `ProxyCtx` | `handle`, `Hooks`, `Context`, `Event`; concurrent example `test_http_while_tunnel_open` | Caller supplies session and sockets. No arbitrary user data, cancellation, nonproxy handler or full server options |
+| `OnRequest`, `Do`, `DoFunc`, `NewResponse`, `TextResponse` | `on_request`, `RequestRule`, `new_response`, `text_response`; `filters_tests` short circuit and integration `test_short_circuit` | Buffered, fixed-size; no streaming bodies |
+| `OnResponse`, `HandleBytes`, `Charset` | `on_response`, `ResponseRule`, mutable body and `charset`; `filters_tests`, `test_response_hook_on_transport_failure` | No Go reader/closer semantics; errors produce a mutable 502 rather than a nil response |
 | `dispatcher.go` conditions | `url_is`, `url_has_prefix`, `dst_host_is`, `is_local_host`, `content_type_is`, `status_code_is` | Raw paths, normalized hosts; missing source IP and regex |
 | `RoundTripper`, `ConnectDial`, `NewConnectDialToProxy` | `Transport`, `Direct`, `round_trip`, `dial`, `round_trip_via`, `connect_via`; integration `test_forward`, `test_dial_failure`, `test_parent_http`, `test_parent_connect` | No environment selection, authenticated parent, pooling or transparent decompression |
 | `HandleConnect`, `AlwaysReject`, `HijackConnect` | `on_connect`, `ConnectRule`, `ConnectAction`, transport hijack callback. `test_deny`, `test_early_and_half_close`, `test_auth_challenge`, `test_hijack`, `test_redirect_tls` | 407 challenge only, no built-in authentication or retries |

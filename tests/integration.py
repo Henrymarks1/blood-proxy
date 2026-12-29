@@ -98,6 +98,18 @@ class Chained(Harness):
 
 
 class Proxy(Harness):
+    def test_http_while_tunnel_open(self):
+        self.send(f"CONNECT 127.0.0.1:{self.port} HTTP/1.1")
+        with closing(self.origin.accept()[0]) as remote:
+            self.assertIn(b"200 ", read_until(self.client, b"\r\n\r\n"))
+            with connect() as second:
+                second.sendall(b"GET http://origin.invalid/blocked HTTP/1.1\r\n\r\n")
+                self.assertIn(b"403 ", read_until(second, b"blocked"))
+                self.assertTrue(select.select([self.proc.stdout], [], [], 2)[0])
+                self.assertIn(b"synthetic ", self.proc.stdout.readline())
+            remote.sendall(b"still connected")
+            self.assertEqual(read_until(self.client, b"connected"), b"still connected")
+
     def test_auth_challenge(self):
         self.send("CONNECT challenge.invalid:443 HTTP/1.1")
         reply = read_until(self.client, b"\r\n\r\n")
@@ -171,7 +183,7 @@ class Proxy(Harness):
 
     def test_forward(self):
         self.send(f"POST http://127.0.0.1:{self.port}/abc?q=1 HTTP/1.1\r\n"
-                  "Host: wrong\r\nProxy-Authorization: secret\r\nConnection: X-Omit\r\n"
+                  "Host: wrong\r\nAccept-Encoding: gzip\r\nProxy-Authorization: secret\r\nConnection: X-Omit\r\n"
                   "X-Omit: private\r\nContent-Length: 4", b"test")
         with closing(self.origin.accept()[0]) as remote:
             remote.settimeout(2)
@@ -181,6 +193,7 @@ class Proxy(Harness):
             self.assertIn(b"X-Request-Hook: yes", req)
             self.assertNotIn(b"secret", req)
             self.assertNotIn(b"private", req)
+            self.assertNotIn(b"accept-encoding", req.lower())
             remote.sendall(b"HTTP/1.1 201 Created\r\nContent-Length: 3\r\n\r\n\x00ok")
             reply = read_until(self.client, b"\x00ok")
             self.assertIn(b"201 ", reply)
@@ -222,6 +235,13 @@ class Proxy(Harness):
         self.origin.close()
         self.send(f"CONNECT 127.0.0.1:{self.port} HTTP/1.1")
         self.assertIn(b"502 ", self.client.recv(1024))
+
+    def test_response_hook_on_transport_failure(self):
+        self.origin.close()
+        self.send(f"GET http://127.0.0.1:{self.port}/ HTTP/1.1")
+        reply = read_until(self.client, b"Bad Gateway")
+        self.assertIn(b"502 ", reply)
+        self.assertIn(b"X-Response-Hook: yes", reply)
 
 
 if __name__ == "__main__":

@@ -86,10 +86,15 @@ priv fn serve(client: std.os.Fd, mut ctx: Context, mut ev: Event) needs { Hooks,
             reply
         }
         .None => {
-            ev.outcome = "upstream_error"
-            let reply = Transport.round_trip(req, mut ctx)?
-            ev.sent = req.body.len()
             ev.outcome = "forwarded"
+            let reply = Transport.round_trip(req, mut ctx) catch {
+                std.sys.IoError { kind, .. } => {
+                    ev.outcome = "upstream_error"
+                    ctx.transport_error = .Some(kind)
+                    text_response(502, "Bad Gateway")
+                }
+            }
+            if ev.outcome == "forwarded" { ev.sent = req.body.len() }
             reply
         }
     }
@@ -98,11 +103,14 @@ priv fn serve(client: std.os.Fd, mut ctx: Context, mut ev: Event) needs { Hooks,
     let length: Option<u64> = if empty { .None } else { .Some(res.body.len()) }
     if line[0] == "HEAD" && !empty && res.body.is_empty() { length = res.head_length }
     let wire = "${line[2]} ${res.status} \r\n${fields(res.headers, length)}"
+    let outcome = ev.outcome.clone()
+    ev.outcome = "write_error"
     std.sys.Net.send(client, std.bytes.of_str(wire))?
     if !empty && line[0] != "HEAD" && !res.body.is_empty() {
         std.sys.Net.send(client, res.body.view_of())?
         ev.received = res.body.len()
     }
+    ev.outcome = outcome
 }
 
 pub fn handle(client: std.os.Fd, session: u64) needs { Hooks, Transport, std.sys.Net, std.sys.Poll, std.sys.Clock } {

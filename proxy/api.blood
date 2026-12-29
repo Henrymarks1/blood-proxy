@@ -8,6 +8,7 @@ pub struct Request {
     pub path: str
     pub headers: Vec<Header>
     pub body: std.bytes.Bytes
+    pub keep_accept_encoding: bool = false
 }
 pub struct Response {
     pub status: u16
@@ -21,6 +22,7 @@ pub struct Context {
     pub user_data: str = ""
     pub connect_target: Option<Destination> = .None
     pub proxy_authorization: str = ""
+    pub transport_error: Option<std.sys.IoKind> = .None
 }
 pub struct Event {
     pub outcome: str = "invalid"
@@ -43,7 +45,11 @@ pub service Transport {
 }
 
 pub fn text_response(status: u16, text: str) -> Response {
+    new_response(status, "text/plain; charset=utf-8", text)
+}
+
+pub fn new_response(status: u16, content_type: str, text: str) -> Response {
     let body = std.bytes.Bytes.new()
     body.push_str(text)
-    Response { status, headers: [Header { name: "Content-Type", value: "text/plain; charset=utf-8" }], body }
+    Response { status, headers: [Header { name: "Content-Type", value: content_type.clone() }], body }
 }

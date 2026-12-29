@@ -24,14 +24,14 @@ priv layer Demo: proxy.Hooks needs { std.sys.Stdio } {
     }
 }
 
-priv layer Routes: proxy.Transport needs { std.sys.Net, std.sys.Dns, std.sys.Env } {
+priv layer Routes(move parent_proxy: Option<proxy.Destination>): proxy.Transport needs { std.sys.Net, std.sys.Dns } {
     fn dial(target: proxy.Destination) -> std.os.Fd fails { std.sys.IoError } {
-        if parent() is .Some(next) { return proxy.connect_via(target, next)? }
+        if parent_proxy is .Some(next) { return proxy.connect_via(target, next)? }
         proxy.dial(target)?
     }
 
     fn round_trip(req: proxy.Request, mut _ctx: proxy.Context) -> proxy.Response fails { std.sys.IoError } {
-        if parent() is .Some(next) { return proxy.round_trip_via(req, next)? }
+        if parent_proxy is .Some(next) { return proxy.round_trip_via(req, next)? }
         proxy.round_trip(req)?
     }
 
@@ -53,16 +53,28 @@ priv fn parent() -> Option<proxy.Destination> needs { std.sys.Env } {
     .Some(proxy.Destination { host: "127.0.0.1", port: std.num.parse_u16(args[0]) ?? 0 })
 }
 
-pub fn main() fails { std.sys.IoError } {
-    provide { std.sys.Host, Demo, Routes } {
-        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(8899), std.sys.ListenOptions {})?
-        defer std.sys.Net.close_quiet(move listener)
-        let id: u64 = 0
+priv fn worker(listener: std.os.Fd, next: Option<proxy.Destination>, ids: std.sync.Atomic<u64>) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError } {
+    let route = next.clone()
+    provide { Demo, Routes(move route) } {
         loop {
             let client = std.sys.Net.accept(listener)?
-            id += 1
-            proxy.handle(client, id)
+            proxy.handle(client, ids.fetch_add(1, .Relaxed))
             std.sys.Net.close_quiet(move client)
+        }
+    }
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(8899), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let next = parent()
+        let ids = std.sync.Atomic.new<u64>(1)
+        let _workers = all {
+            worker(listener, next, ids)?,
+            worker(listener, next, ids)?,
+            worker(listener, next, ids)?,
+            worker(listener, next, ids)?
         }
     }
 }

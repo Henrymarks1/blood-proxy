@@ -66,7 +66,13 @@ pub fn connect_via(target: Destination, parent: Destination) -> std.os.Fd from {
 
 priv fn exchange(req: Request, upstream: std.os.Fd, path: str) -> Response needs { std.sys.Net } fails { std.sys.IoError } {
     let host = authority(req.destination)
-    let head = "${req.method} $path HTTP/1.1\r\nHost: $host\r\n${fields(req.headers, .Some(req.body.len()))}"
+    let headers: Vec<Header> = []
+    for h in req.headers {
+        if req.keep_accept_encoding || std.text.ascii_lower_str(h.name) != "accept-encoding" {
+            headers.push(h.clone())
+        }
+    }
+    let head = "${req.method} $path HTTP/1.1\r\nHost: $host\r\n${fields(headers, .Some(req.body.len()))}"
     std.sys.Net.send(upstream, std.bytes.of_str(head))?
     if !req.body.is_empty() { std.sys.Net.send(upstream, req.body.view_of())? }
     let h = read_head(upstream)?
