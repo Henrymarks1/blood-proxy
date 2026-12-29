@@ -39,7 +39,7 @@ priv fn tunnel(client: std.os.Fd, upstream: std.os.Fd, early: std.bytes.Bytes, m
     }
 }
 
-priv fn serve(client: std.os.Fd, mut ctx: Context, mut ev: Event, mut pending: std.bytes.Bytes, mut again: bool, options: Options) needs { Hooks, Transport, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+priv fn serve(client: std.os.Fd, mut ctx: Context, mut ev: Event, mut pending: std.bytes.Bytes, mut again: bool, options: Options) needs { std.tasks.Tasks, Hooks, Transport, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     let h = read_head_from(client, pending)?
     pending.clear()
     ctx.proxy_authorization = h.authorization.clone()
@@ -151,16 +151,16 @@ priv fn serve(client: std.os.Fd, mut ctx: Context, mut ev: Event, mut pending: s
     ev.outcome = outcome
 }
 
-pub fn handle(client: std.os.Fd, session: u64) needs { Hooks, Transport, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn handle(client: std.os.Fd, session: u64) needs { std.tasks.Tasks, Hooks, Transport, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let pending = std.bytes.Bytes.new()
     let _again = transaction(client, session, mut pending, false, Options {})
 }
 
-pub fn serve_connection(client: std.os.Fd, ids: std.sync.Atomic<u64>) needs { Hooks, Transport, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn serve_connection(client: std.os.Fd, ids: std.sync.Atomic<u64>) needs { std.tasks.Tasks, Hooks, Transport, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     serve_with(client, ids, Options {})
 }
 
-pub fn serve_with(client: std.os.Fd, ids: std.sync.Atomic<u64>, options: Options) needs { Hooks, Transport, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn serve_with(client: std.os.Fd, ids: std.sync.Atomic<u64>, options: Options) needs { std.tasks.Tasks, Hooks, Transport, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let pending = std.bytes.Bytes.new()
     let requests: u64 = 0
     loop {
@@ -171,7 +171,7 @@ pub fn serve_with(client: std.os.Fd, ids: std.sync.Atomic<u64>, options: Options
     }
 }
 
-priv fn transaction(client: std.os.Fd, session: u64, mut pending: std.bytes.Bytes, persistent: bool, options: Options) -> bool needs { Hooks, Transport, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn transaction(client: std.os.Fd, session: u64, mut pending: std.bytes.Bytes, persistent: bool, options: Options) -> bool needs { std.tasks.Tasks, Hooks, Transport, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let start = std.sys.Clock.now()
     let ctx = Context { session, source_ip: options.source_ip.clone() }
     let ev = Event {}

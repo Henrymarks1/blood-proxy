@@ -98,6 +98,31 @@ class Chained(Harness):
 
 
 class Proxy(Harness):
+    def test_duplex(self):
+        self.send(f"PUT http://127.0.0.1:{self.port}/upload HTTP/1.1\r\n"
+                  "Content-Length: 8", b"half")
+        with closing(self.origin.accept()[0]) as remote:
+            remote.settimeout(2)
+            self.assertTrue(read_until(remote, b"\r\n\r\nhalf").endswith(b"half"))
+            remote.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nping")
+            self.assertTrue(read_until(self.client, b"ping").endswith(b"ping"))
+            self.client.sendall(b"done")
+            self.assertEqual(read_until(remote, b"done"), b"done")
+            remote.sendall(b"pong")
+            self.assertEqual(read_until(self.client, b"pong"), b"pong")
+
+    def test_early_upload_rejection(self):
+        self.send(f"PUT http://127.0.0.1:{self.port}/upload HTTP/1.1\r\n"
+                  "Content-Length: 500000", b"half")
+        with closing(self.origin.accept()[0]) as remote:
+            remote.settimeout(2)
+            self.assertTrue(read_until(remote, b"\r\n\r\nhalf").endswith(b"half"))
+            remote.sendall(b"HTTP/1.1 413 Too Large\r\nContent-Length: 0\r\n\r\n")
+            reply = read_until(self.client, b"\r\n\r\n")
+            self.assertIn(b"413 ", reply)
+            self.assertIn(b"Connection: close", reply)
+            self.assertEqual(self.client.recv(32), b"")
+
     def test_stream_upload(self):
         self.send(f"PUT http://127.0.0.1:{self.port}/upload HTTP/1.1\r\n"
                   "Content-Length: 8\r\nExpect: 100-continue")

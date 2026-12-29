@@ -41,9 +41,34 @@ priv fn chunked_fields(announced: Vec<str>) -> str {
     framing
 }
 
-priv fn stream(client: std.os.Fd, req: Request, mut ctx: Context, mut ev: Event, mut early: std.bytes.Bytes, mut again: bool, incoming: Head, upload: bool, destination_headers: Vec<Header>) needs { Transport, Hooks, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+priv struct Upload {
+    sent: u64 = 0
+    pending: std.bytes.Bytes
+    failed: bool = false
+}
+
+priv fn send_upload(client: std.os.Fd, upstream: std.os.Fd, incoming: Head) -> Upload needs { std.sys.Net } {
+    let result = Upload { pending: std.bytes.Bytes.new() }
+    try {
+        if incoming.chunked {
+            stream_chunks(client, upstream, incoming.rest, mut result.sent, mut result.pending)?
+        } else if incoming.length is .Some(n) {
+            result.pending = incoming.rest.clone()
+            copy_exact(client, upstream, mut result.pending, n, mut result.sent)?
+        }
+    } catch {
+        std.sys.IoError { .. } => {
+            result.failed = true
+            std.sys.Net.shutdown_write(upstream) ?? ()
+        }
+    }
+    result
+}
+
+priv fn stream(client: std.os.Fd, req: Request, mut ctx: Context, mut ev: Event, mut early: std.bytes.Bytes, mut again: bool, incoming: Head, upload: bool, destination_headers: Vec<Header>) needs { Transport, Hooks, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
     let upstream = Transport.dial(req.destination)?
     defer std.sys.Net.close_quiet(move upstream)
+    let uploaded = std.sync.Atomic.new<bool>(true)
     let conn = if req.upgrade.is_empty() { "Connection: close\r\n" } else { "Connection: Upgrade\r\nUpgrade: ${req.upgrade}\r\n" }
     if upload {
         if !req.body.is_empty() || !req.trailers.is_empty() { fail invalid() }
@@ -51,19 +76,45 @@ priv fn stream(client: std.os.Fd, req: Request, mut ctx: Context, mut ev: Event,
         if incoming.chunked { framing.push(chunked_fields(incoming.announced)) }
         send_head(req, upstream, req.path, framing, incoming.length)?
         if incoming.expect_continue { std.sys.Net.send(client, std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n"))? }
-        ev.outcome = "invalid"
-        if incoming.chunked {
-            stream_chunks(client, upstream, incoming.rest, mut ev.sent, mut early)?
-        } else if incoming.length is .Some(n) {
-            early = incoming.rest.clone()
-            copy_exact(client, upstream, mut early, n, mut ev.sent)?
+        if req.upgrade.is_empty() {
+            uploaded.store(false, .Release)
+            scope {
+                let task = fork {
+                    let upload_result = send_upload(client, upstream, incoming)
+                    uploaded.store(!upload_result.failed, .Release)
+                    upload_result
+                }
+                let failed = try {
+                    receive_response(client, upstream, req, mut ctx, mut ev, early, mut again, destination_headers, conn, uploaded)?
+                    false
+                } catch { std.sys.IoError { .. } => true }
+                if uploaded.load(.Acquire) || std.tasks.Task.is_finished(task) {
+                    let result = std.tasks.Task.join_ok(move task)
+                    ev.sent = result.sent
+                    early = result.pending
+                    if result.failed { again = false }
+                } else {
+                    again = false
+                    std.tasks.Task.cancel(move task)
+                }
+                if failed { fail invalid() }
+            }
+            return
         }
-        ev.outcome = "upstream_error"
+        let result = send_upload(client, upstream, incoming)
+        if result.failed { fail invalid() }
+        ev.sent = result.sent
+        early = result.pending
     } else {
         send_request(req, upstream, req.path, conn)?
         ev.sent = req.body.len()
     }
+    receive_response(client, upstream, req, mut ctx, mut ev, early, mut again, destination_headers, conn, uploaded)?
+}
+
+priv fn receive_response(client: std.os.Fd, upstream: std.os.Fd, req: Request, mut ctx: Context, mut ev: Event, early: std.bytes.Bytes, mut again: bool, destination_headers: Vec<Header>, conn: str, uploaded: std.sync.Atomic<bool>) needs { Hooks, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     let h = final_head(upstream)?
+    if !uploaded.load(.Acquire) { again = false }
     let status = status_code(h)?
     let res = Response { status, headers: h.headers.clone(), body: std.bytes.Bytes.new(), streaming: true, head_length: h.length }
     Hooks.response(req, mut res, mut ctx)
