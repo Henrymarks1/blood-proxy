@@ -69,6 +69,7 @@ priv fn serve(client: std.os.Fd, mut ctx: Context, mut ev: Event) needs { Hooks,
         return
     }
     let req = request(line, h.headers)?
+    if h.expect_continue { std.sys.Net.send(client, std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n"))? }
     req.body = body(client, h, false)?
     let res = match Hooks.request(mut req, mut ctx) {
         .Some(reply) => {
@@ -86,6 +87,7 @@ priv fn serve(client: std.os.Fd, mut ctx: Context, mut ev: Event) needs { Hooks,
     Hooks.response(req, mut res, mut ctx)
     let empty = res.status == 204 || res.status == 304
     let length: Option<u64> = if empty { .None } else { .Some(res.body.len()) }
+    if line[0] == "HEAD" && !empty && res.body.is_empty() { length = res.head_length }
     let wire = "${line[2]} ${res.status} \r\n${fields(res.headers, length)}"
     std.sys.Net.send(client, std.bytes.of_str(wire))?
     if !empty && line[0] != "HEAD" && !res.body.is_empty() {

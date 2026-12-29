@@ -1,7 +1,8 @@
 namespace proxy
 
 pub fn authority(d: Destination) -> str {
-    if d.port == 80 { d.host.clone() } else { "${d.host}:${d.port}" }
+    let host = if d.host.contains(":") { "[${d.host}]" } else { d.host.clone() }
+    if d.port == 80 { host } else { "$host:${d.port}" }
 }
 
 pub fn url_is(req: Request, urls: Vec<str>) -> bool {

@@ -7,10 +7,10 @@ Reference: [elazarl/goproxy at fd0c145](https://github.com/elazarl/goproxy/tree/
 | `ProxyHttpServer`, `ServeHTTP`, `ProxyCtx` | `handle`, `Hooks`, `Context`, `Event`; integration example | Caller supplies session and sockets. No concurrent server, arbitrary user data, cancellation, nonproxy handler or full server options |
 | `OnRequest`, `Do`, `DoFunc`, `NewResponse`, `TextResponse` | `on_request`, `RequestRule`, `Response`, `text_response`; `filters_tests` short circuit and integration `test_short_circuit` | Buffered, fixed-size; no streaming bodies |
 | `OnResponse`, `HandleBytes`, `Charset` | `on_response`, `ResponseRule`, mutable body and `charset`; `filters_tests` | No Go reader/closer semantics or response hook on transport failure |
-| `dispatcher.go` conditions | `url_is`, `url_has_prefix`, `dst_host_is`, `is_local_host`, `content_type_is`, `status_code_is` | Raw paths, normalized hosts; missing source IP, regex and IPv6 handling |
+| `dispatcher.go` conditions | `url_is`, `url_has_prefix`, `dst_host_is`, `is_local_host`, `content_type_is`, `status_code_is` | Raw paths, normalized hosts; missing source IP and regex |
 | `RoundTripper`, `ConnectDial` | `Transport`, `Direct`, `round_trip`, `dial`; integration `test_forward`, `test_dial_failure` | No proxy chaining, environment selection, pooling or transparent decompression |
 | `HandleConnect`, `AlwaysReject`, `HijackConnect` | `on_connect`, `ConnectRule`, `ConnectAction`, transport hijack callback. `test_deny`, `test_early_and_half_close` target `TestConnectEarlyClientBytes` and reply version | No built-in auth challenge; redirect and hijack require additional integration coverage |
-| `RemoveProxyHeaders`, HTTP framing | connection-token stripping, repeated fields, length and EOF framing; `test_forward` | Chunking, trailers, HEAD metadata, streaming, upgrades and Expect outstanding |
+| `RemoveProxyHeaders`, HTTP framing | connection-token stripping, repeated fields, length, chunked and EOF framing; `test_forward`, `test_head`, `test_chunked_continue`, `test_reject_ambiguous_length` | Trailers, streaming, upgrades and upstream informational responses outstanding |
 | `AlwaysMitm`, `TLSConfigFromCA`, `CertStorage`, HTTP/2 | Not implemented. CONNECT is opaque. | Blood 0.0.26 warns its TLS stack is unaudited. Requires a vetted TLS adapter, explicit caller-managed identity and trust, verified upstream hostname, and dedicated tests. No shared CA keys. |
 
 Scope: the root library first. Optional extensions and examples are not included in this matrix.

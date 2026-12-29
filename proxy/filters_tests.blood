@@ -20,6 +20,14 @@ priv fn modify(_req: Request, mut res: Response, mut _ctx: Context) {
 
 priv fn reject(_target: Destination, mut _ctx: Context) -> ConnectAction { .Reject }
 
+test "IPv6 literals keep brackets on the wire, not in the socket address" {
+    let d = destination("[::1]:8443", true)?
+    assert d.host == "::1"
+    assert d.port == 8443
+    assert is_local_host(d)
+    assert authority(d) == "[::1]:8443"
+}
+
 test "request handlers see prior context and stop on synthetic response" {
     let req = sample()
     let ctx = Context { session: 9 }

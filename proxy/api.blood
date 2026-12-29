@@ -9,7 +9,12 @@ pub struct Request {
     pub headers: Vec<Header>
     pub body: std.bytes.Bytes
 }
-pub struct Response { pub status: u16, pub headers: Vec<Header>, pub body: std.bytes.Bytes }
+pub struct Response {
+    pub status: u16
+    pub headers: Vec<Header>
+    pub body: std.bytes.Bytes
+    pub head_length: Option<u64> = .None
+}
 pub enum ConnectAction { Accept, Reject, Redirect { target: Destination }, Hijack }
 pub struct Context { pub session: u64, pub user_data: str = "" }
 pub struct Event {

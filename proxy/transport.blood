@@ -2,6 +2,10 @@ namespace proxy
 
 pub fn dial(target: Destination) -> std.os.Fd from {} needs { std.sys.Net, std.sys.Dns } fails { std.sys.IoError } {
     let timeout = std.os.Timespec { sec: 5, nsec: 0 }
+    if target.host.contains(":") {
+        let addr = std.sys.SocketAddr.parse_ip(target.host, target.port) catch { std.Malformed {} => fail invalid() }
+        return std.sys.Net.connect(addr, .Some(timeout))?
+    }
     let names = std.sys.Dns.resolve(target.host) ?? []
     let addresses = std.sys.SocketAddr.from_dns(names, target.port) ?? []
     for addr in addresses {
@@ -12,6 +16,7 @@ pub fn dial(target: Destination) -> std.os.Fd from {} needs { std.sys.Net, std.s
 }
 
 priv fn body(fd: std.os.Fd, h: Head, unknown: bool) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError } {
+    if h.chunked { return decode_chunks(fd, h.rest)? }
     let data = std.bytes.Bytes.new()
     data.push_bytes(h.rest.view_of())
     let limit: u64 = 8388608
@@ -44,7 +49,7 @@ pub fn round_trip(req: Request) -> Response needs { std.sys.Net, std.sys.Dns } f
     let data = if req.method == "HEAD" || status == 204 || status == 304 {
         std.bytes.Bytes.new()
     } else { body(upstream, h, true)? }
-    Response { status, headers: h.headers, body: data }
+    Response { status, headers: h.headers, body: data, head_length: h.length }
 }
 
 pub layer Direct: Transport needs { std.sys.Net, std.sys.Dns } {

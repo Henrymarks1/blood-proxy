@@ -4,6 +4,8 @@ priv struct Head {
     line: str
     headers: Vec<Header>
     length: Option<u64>
+    chunked: bool
+    expect_continue: bool
     rest: std.bytes.Bytes
 }
 
@@ -12,6 +14,19 @@ priv fn invalid() -> std.sys.IoError {
 }
 
 priv fn destination(authority: str, explicit: bool) -> Destination fails { std.sys.IoError } {
+    if authority.starts_with("[") {
+        let end = authority.find("]") ?? 0
+        if end < 2 { fail invalid() }
+        let host = authority[1..end].clone()
+        let addr = std.sys.SocketAddr.parse_ip(host, 80) catch { std.Malformed {} => fail invalid() }
+        if addr.is_v4() { fail invalid() }
+        let rest = authority[end + 1..authority.len()].clone()
+        if rest.is_empty() && !explicit { return Destination { host, port: 80 } }
+        if !rest.starts_with(":") { fail invalid() }
+        let port = std.num.parse_u16(rest[1..rest.len()].clone()) ?? 0
+        if port == 0 { fail invalid() }
+        return Destination { host, port }
+    }
     let parts = authority.split(":")
     if parts.len() > 2 || (explicit && parts.len() != 2) || parts[0].is_empty() { fail invalid() }
     let host = std.text.ascii_lower_str(parts[0])
@@ -37,7 +52,7 @@ priv fn request(line: Vec<str>, headers: Vec<Header>) -> Request fails { std.sys
 
 priv fn reserved(name: str) -> bool {
     let names: Vec<str> = ["connection", "keep-alive", "proxy-connection", "proxy-authorization", "proxy-authenticate",
-     "te", "trailer", "transfer-encoding", "upgrade", "content-length", "host"]
+     "te", "trailer", "transfer-encoding", "upgrade", "content-length", "host", "expect"]
     names.contains(name)
 }
 
@@ -46,6 +61,8 @@ priv fn parse(text: str, move rest: std.bytes.Bytes) -> Head fails { std.sys.IoE
     let headers: Vec<Header> = []
     let skip: Vec<str> = []
     let length: Option<u64> = .None
+    let chunked = false
+    let expect_continue = false
     for i in 0..text.len() {
         let b = text.byte(i)
         if b == 127 || (b < 32 && b != 13 && b != 10 && b != 9) { fail invalid() }
@@ -63,9 +80,20 @@ priv fn parse(text: str, move rest: std.bytes.Bytes) -> Head fails { std.sys.IoE
         }
         let name = std.text.ascii_lower_str(raw[0..colon].clone())
         let value = raw[colon + 1..raw.len()].clone().trim()
-        if name == "transfer-encoding" || name == "expect" || name == "upgrade" { fail invalid() }
+        if name == "upgrade" { fail invalid() }
+        if name == "expect" {
+            if std.text.ascii_lower_str(value) != "100-continue" { fail invalid() }
+            expect_continue = true
+        }
+        if name == "transfer-encoding" {
+            if chunked || std.text.ascii_lower_str(value) != "chunked" { fail invalid() }
+            chunked = true
+        }
         if name == "content-length" {
             if length is .Some(_) { fail invalid() }
+            for j in 0..value.len() {
+                if !std.text.is_ascii_digit(value.byte(j)) { fail invalid() }
+            }
             let n = std.num.parse_u64(value) ?? std.u64.MAX
             if n == std.u64.MAX { fail invalid() }
             length = .Some(n)
@@ -79,7 +107,8 @@ priv fn parse(text: str, move rest: std.bytes.Bytes) -> Head fails { std.sys.IoE
     for h in headers {
         if !skip.contains(h.name) { kept.push(h.clone()) }
     }
-    Head { line: lines[0].clone(), headers: kept, length, rest }
+    if chunked && length is .Some(_) { fail invalid() }
+    Head { line: lines[0].clone(), headers: kept, length, rest, chunked, expect_continue }
 }
 
 priv fn read_head(fd: std.os.Fd) -> Head needs { std.sys.Net } fails { std.sys.IoError } {

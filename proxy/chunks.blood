@@ -1,0 +1,38 @@
+namespace proxy
+
+priv fn ensure_bytes(fd: std.os.Fd, mut wire: std.bytes.Bytes, end: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    while wire.len() < end {
+        if std.sys.Net.recv_upto(fd, mut wire, 16384)? == 0 { fail invalid() }
+    }
+}
+
+priv fn decode_chunks(fd: std.os.Fd, initial: std.bytes.Bytes) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError } {
+    let wire = std.bytes.Bytes.new()
+    wire.push_bytes(initial.view_of())
+    let out = std.bytes.Bytes.new()
+    let pos: u64 = 0
+    loop {
+        let start = pos
+        while true {
+            if pos - start >= 4096 || pos > 9437184 { fail invalid() }
+            ensure_bytes(fd, mut wire, pos + 2)?
+            if wire.byte(pos) == 13 && wire.byte(pos + 1) == 10 { break }
+            pos += 1
+        }
+        let line = std.text.from_utf8_slice(wire.view_of()[start..pos]) ?? ""
+        let size = line.split(";")[0].clone()
+        if size.is_empty() { fail invalid() }
+        for i in 0..size.len() {
+            if !std.text.is_ascii_hexdigit(size.byte(i)) { fail invalid() }
+        }
+        let n = std.num.parse_u64_radix(size, 16) ?? std.u64.MAX
+        if n > 8388608 - out.len() { fail invalid() }
+        pos += 2
+        let end = pos + n
+        ensure_bytes(fd, mut wire, end + 2)?
+        if wire.byte(end) != 13 || wire.byte(end + 1) != 10 { fail invalid() }
+        if n == 0 { return out }
+        out.push_bytes(wire.view_of()[pos..end])
+        pos = end + 2
+    }
+}
