@@ -7,6 +7,7 @@ priv layer Demo: proxy.Hooks needs { std.sys.Stdio } {
         if req.destination.host == "alias.invalid" {
             req.dial_target = .Some(proxy.Destination { host: "127.0.0.1", port: req.destination.port })
         }
+        if req.destination.host == "dial.invalid" { ctx.user_data = "custom" }
         req.stream_response = req.path == "/stream" || !req.upgrade.is_empty() || proxy.header(req.headers, "Accept") == "text/event-stream"
         req.headers.push(proxy.Header { name: "X-Request-Hook", value: "yes" })
         .None
@@ -32,7 +33,18 @@ priv layer Demo: proxy.Hooks needs { std.sys.Stdio } {
     }
 }
 
-priv layer Routes(move parent_proxy: Option<proxy.Destination>): proxy.Transport needs { std.sys.Net, std.sys.Dns } {
+priv fn route(target: proxy.Destination, ctx: proxy.Context, parent: Option<proxy.Destination>) -> std.os.Fd from {} needs { std.sys.Net, std.sys.Dns } fails { std.sys.IoError } {
+    if parent is .Some(next) { return proxy.connect_via(target, next)? }
+    if ctx.user_data == "custom" && target.host == "dial.invalid" {
+        return proxy.dial(proxy.Destination { host: "127.0.0.1", port: target.port })?
+    }
+    proxy.dial(target)?
+}
+
+priv layer Routes(move parent_proxy: Option<proxy.Destination>): proxy.Transport needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.tasks.Tasks } {
+    fn dial_with(target: proxy.Destination, ctx: proxy.Context) -> std.os.Fd fails { std.sys.IoError } {
+        route(target, ctx, parent_proxy)?
+    }
     fn dial(target: proxy.Destination) -> std.os.Fd fails { std.sys.IoError } {
         if parent_proxy is .Some(next) { return proxy.connect_via(target, next)? }
         proxy.dial(target)?
@@ -41,6 +53,13 @@ priv layer Routes(move parent_proxy: Option<proxy.Destination>): proxy.Transport
     fn round_trip(req: proxy.Request, mut _ctx: proxy.Context) -> proxy.Response fails { std.sys.IoError } {
         if parent_proxy is .Some(next) { return proxy.round_trip_via(req, next)? }
         proxy.round_trip(req)?
+    }
+
+    fn round_trip_with_client(req: proxy.Request, mut ctx: proxy.Context, client: std.os.Fd) -> proxy.Response fails { std.sys.IoError } {
+        if parent_proxy is .Some(next) { return proxy.round_trip_via_with_client(req, next, client)? }
+        let upstream = route(proxy.dial_destination(req), ctx, parent_proxy)?
+        defer std.sys.Net.close_quiet(move upstream)
+        proxy.exchange_with_client(req, upstream, client)?
     }
 
     fn hijack(client: std.os.Fd, early: std.bytes.Bytes, ctx: proxy.Context) fails { std.sys.IoError } {

@@ -2,6 +2,7 @@ import gzip
 import http.server
 import os
 import pathlib
+import socket
 import ssl
 import subprocess
 import sys
@@ -13,9 +14,32 @@ import unittest
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
+    def do_POST(self):
+        self.connection.settimeout(2)
+        data = bytearray()
+        while True:
+            size = int(self.rfile.readline(), 16)
+            if not size:
+                break
+            data.extend(self.rfile.read(size))
+            if self.rfile.read(2) != b"\r\n":
+                return
+        trailers = []
+        while line := self.rfile.readline():
+            if line == b"\r\n":
+                break
+            trailers.append(line)
+        self.server.uploads.append((self.headers.get("Transfer-Encoding"), self.headers.get("Content-Length"),
+                                    self.headers.get("Trailer"), bytes(data), trailers))
+        self.send_response(204)
+        self.end_headers()
+
     def do_GET(self):
         self.server.paths.append(self.path)
         self.server.encodings.append(self.headers.get("Accept-Encoding"))
+        self.server.seen.set()
+        if self.server.pause:
+            self.server.release.wait(4)
         if self.server.stall:
             self.server.release.wait(5)
             self.close_connection = True
@@ -60,8 +84,11 @@ class Transport(unittest.TestCase):
         self.server = Origin(("127.0.0.1", 0), Handler)
         self.server.connections = 0
         self.server.paths = []
+        self.server.uploads = []
+        self.server.seen = threading.Event()
         self.server.encodings = []
         self.server.stall = False
+        self.server.pause = False
         self.server.trailers = False
         self.server.release = threading.Event()
         self.addCleanup(self.server.server_close)
@@ -105,6 +132,52 @@ class Transport(unittest.TestCase):
         self.server.trailers = True
         self.start()
         self.assertEqual(self.fetch(), b"200::data\ngrpc-status: 0\nx-late: done\n" * 2)
+
+    def test_request_trailers(self):
+        self.start()
+        self.assertEqual(self.fetch(mode="upload"), b"204::\n" * 2)
+        self.assertEqual(self.server.uploads, [
+            ("chunked", None, "X-Sum, X-End", data, [b"X-Sum: done\r\n", b"X-End: two\r\n"])
+            for data in (b"", b"payload")
+        ])
+
+    def test_invalid_request_trailer_rejected_before_dial(self):
+        self.start()
+        self.fetch(mode="invalid-trailer", expected=1)
+        self.assertEqual(self.server.connections, 0)
+
+    def proxy_client(self):
+        proc = subprocess.Popen([sys.argv[1], "http", "127.0.0.1", str(self.port), "", "serve", "8000"],
+                                stdout=subprocess.PIPE)
+        self.addCleanup(proc.stdout.close)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.terminate)
+        client = socket.create_connection(("127.0.0.1", int(proc.stdout.readline())), timeout=4)
+        self.addCleanup(client.close)
+        client.sendall(f"GET http://127.0.0.1:{self.port}/first HTTP/1.1\r\n\r\n".encode())
+        self.assertTrue(self.server.seen.wait(2))
+        return proc, client
+
+    def test_disconnect_cancels_buffered_transfer(self):
+        self.server.stall = True
+        self.start()
+        proc, client = self.proxy_client()
+        client.close()
+        self.assertEqual(proc.wait(timeout=4), 0)
+        self.assertEqual(proc.stdout.read(), b"error 42\n")
+
+    def test_disconnect_monitor_leaves_next_request_intact(self):
+        self.server.pause = True
+        self.start()
+        proc, client = self.proxy_client()
+        client.sendall(f"GET http://127.0.0.1:{self.port}/next HTTP/1.1\r\n\r\n".encode())
+        self.server.release.set()
+        reply = bytearray()
+        while part := client.recv(4096):
+            reply.extend(part)
+        self.assertEqual(reply.count(b"HTTP/1.1 200 "), 2)
+        self.assertEqual(proc.wait(timeout=2), 0)
+        self.assertEqual(self.server.paths, ["/first", "/next"])
 
     def test_http2(self):
         binary = str(pathlib.Path(self.key).with_name("h2_origin"))

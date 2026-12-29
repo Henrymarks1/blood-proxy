@@ -48,6 +48,54 @@ pub fn round_trip(req: Request) -> Response needs { std.sys.Net, std.sys.Dns } f
     exchange(req, upstream, req.path)?
 }
 
+priv fn disconnected(client: std.os.Fd, mut poller: std.sys.Poller) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    loop {
+        let events: Vec<std.sys.PollEvent> = []
+        if std.sys.Poll.wait(mut poller, mut events, .None)? == 0 { continue }
+        for event in events {
+            if event.token.raw == std.sys.WAKE_TOKEN.raw { return false }
+            if event.error || std.sys.Net.readable(client)? == 0 { return true }
+            std.sys.Poll.deregister_fd(mut poller, client.borrow())?
+        }
+    }
+}
+
+pub fn exchange_with_client(req: Request, upstream: std.os.Fd, client: std.os.Fd) -> Response needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
+    monitored_exchange(req, upstream, client, req.path)?
+}
+
+priv fn monitored_exchange(req: Request, upstream: std.os.Fd, client: std.os.Fd, target: str) -> Response needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer close_poll(mut poller)
+    std.sys.Poll.register_fd(mut poller, client.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let wake = poller.waker(std.sys.WAKE_TOKEN)?
+    defer wake.release()
+    scope {
+        let task = fork {
+            defer wake.wake()
+            let result: std.Result<Response, std.sys.IoError> = try {
+                .Ok(exchange(req, upstream, target)?)
+            } catch { std.sys.IoError { kind, path } => .Err(std.sys.IoError { kind, path }) }
+            result
+        }
+        if disconnected(client, mut poller) ?? true {
+            std.tasks.Task.cancel(move task)
+            fail std.sys.IoError { kind: .BrokenPipe, path: "" }
+        }
+        match std.tasks.Task.join_ok(move task) {
+            .Ok(res) => res
+            .Err(err) => fail err
+        }
+    }
+}
+
+pub fn round_trip_via_with_client(req: Request, parent: Destination, client: std.os.Fd) -> Response needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
+    if req.dial_target is .Some(_) { fail invalid() }
+    let upstream = dial(parent)?
+    defer std.sys.Net.close_quiet(move upstream)
+    monitored_exchange(req, upstream, client, "http://${request_authority(req)}${req.path}")?
+}
+
 pub fn round_trip_via(req: Request, parent: Destination) -> Response needs { std.sys.Net, std.sys.Dns } fails { std.sys.IoError } {
     if req.dial_target is .Some(_) { fail invalid() }
     let upstream = dial(parent)?
@@ -104,12 +152,17 @@ priv fn exchange(req: Request, upstream: std.os.Fd, path: str) -> Response needs
     Response { status, headers: h.headers, body: data, head_length: h.length, trailers }
 }
 
-pub layer Direct: Transport needs { std.sys.Net, std.sys.Dns } {
+pub layer Direct: Transport needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.tasks.Tasks } {
     fn dial(target: Destination) -> std.os.Fd fails { std.sys.IoError } {
         proxy.dial(target)?
     }
     fn round_trip(req: Request, mut _ctx: Context) -> Response fails { std.sys.IoError } {
         proxy.round_trip(req)?
+    }
+    fn round_trip_with_client(req: Request, mut _ctx: Context, client: std.os.Fd) -> Response fails { std.sys.IoError } {
+        let upstream = proxy.dial(dial_destination(req))?
+        defer std.sys.Net.close_quiet(move upstream)
+        exchange_with_client(req, upstream, client)?
     }
     fn hijack(_client: std.os.Fd, _early: std.bytes.Bytes, _ctx: Context) fails { std.sys.IoError } {
         fail invalid()

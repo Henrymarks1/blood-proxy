@@ -17,7 +17,7 @@ priv fn match_path(req: Request) -> str {
     let raw = req.path.split("?")[0].clone()
     if raw == "/" && req.original_path_empty { return "" }
     let path = ""
-    std.url.decode_component(raw, mut path) catch { std.Malformed {} => return raw }
+    std.url.decode_segment(raw, mut path) catch { std.Malformed {} => return raw }
     path
 }
 
@@ -123,13 +123,46 @@ priv fn mime_token(s: str) -> bool {
     true
 }
 
+priv fn extended_value(value: str, first: bool) -> Option<str> {
+    let start: u64 = 0
+    if first {
+        let split = value.find("'") ?? return .None
+        let encoding = std.text.ascii_lower_str(value[0..split].clone())
+        if encoding != "utf-8" && encoding != "us-ascii" { return .None }
+        let language_end = value.find_from("'", split + 1) ?? return .None
+        start = language_end + 1
+    }
+    let decoded = ""
+    std.url.decode_segment(value[start..value.len()].clone(), mut decoded) catch { std.Malformed {} => return .None }
+    .Some(decoded)
+}
+
+priv fn charset_value(params: Map<str, str>) -> str {
+    let plain = params.get("charset") ?? ""
+    if params.get_view("charset*") is .Some(single) {
+        return extended_value(single, true) ?? plain
+    }
+    let result = ""
+    let i: u64 = 0
+    loop {
+        let key = "charset*$i"
+        if params.get_view(key) is .Some(part) {
+            result.push(part)
+        } else if params.get_view("$key*") is .Some(encoded) {
+            result.push(extended_value(encoded, i == 0) ?? "")
+        } else { break }
+        i += 1
+    }
+    if i == 0 { plain } else { result }
+}
+
 pub fn charset(res: Response) -> str {
     let s = header(res.headers, "Content-Type")
     let i = s.find(";") ?? s.len()
     let media = s[0..i].trim().split("/")
     if media.len() > 2 { return "" }
     for part in media { if !mime_token(part) { return "" } }
-    let found: Option<str> = .None
+    let params: Map<str, str> = Map.new()
     while i < s.len() {
         if s.byte(i) != ';' { return "" }
         i += 1
@@ -160,12 +193,10 @@ pub fn charset(res: Response) -> str {
             value = s[begin..i].trim().clone()
             if !mime_token(value) { return "" }
         }
-        if key == "charset" {
-            if found is .Some(previous) { if previous != value { return "" } }
-            found = .Some(move value)
-        }
+        if params.get_view(key) is .Some(previous) { if previous != value { return "" } }
+        params.insert(move key, move value)
     }
-    found ?? ""
+    charset_value(params)
 }
 
 pub struct RequestRule {

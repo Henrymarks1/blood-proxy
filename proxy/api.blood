@@ -73,6 +73,12 @@ pub service Hooks {
 pub service Transport {
     fn round_trip(req: Request, mut ctx: Context) -> Response fails { std.sys.IoError }
     fn dial(target: Destination) -> std.os.Fd from {} fails { std.sys.IoError }
+    fn dial_with(target: Destination, _ctx: Context) -> std.os.Fd from {} fails { std.sys.IoError } {
+        Transport.dial(target)?
+    }
+    fn round_trip_with_client(req: Request, mut ctx: Context, _client: std.os.Fd) -> Response fails { std.sys.IoError } {
+        Transport.round_trip(req, mut ctx)?
+    }
     fn hijack(client: std.os.Fd, early: std.bytes.Bytes, ctx: Context) fails { std.sys.IoError }
 }
 

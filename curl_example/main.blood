@@ -1,5 +1,19 @@
 namespace curl_example
 
+priv layer Probe: proxy.Hooks needs { std.sys.Stdio } {
+    fn request(mut req: proxy.Request, mut _ctx: proxy.Context) -> Option<proxy.Response> {
+        if req.destination.host != "127.0.0.1" { return .Some(proxy.text_response(403, "loopback only")) }
+        .None
+    }
+    fn response(_req: proxy.Request, mut _res: proxy.Response, mut ctx: proxy.Context) {
+        if ctx.transport_error is .Some(kind) {
+            if kind is .Other(code) { std.sys.Stdio.write_out("error $code\n") ?? () }
+        }
+    }
+    fn connect(_target: proxy.Destination, mut _ctx: proxy.Context) -> proxy.ConnectAction { .Reject }
+    fn complete(_ctx: proxy.Context, _event: proxy.Event) {}
+}
+
 priv fn cancel_later() -> bool needs { std.sys.Clock, curl_transport.Native } {
     std.sys.Clock.sleep(std.time.Duration { ns: 150000000 })
     curl_transport.cancel(1)
@@ -39,8 +53,24 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             if cancelled && sent { return 4 }
             return 5
         }
-        provide { curl_transport.Client(move config) } {
+        if args[4] == "upload" || args[4] == "invalid-trailer" {
+            req.method = "POST"
+            req.trailers = [proxy.Header { name: "X-Sum", value: "done" }, proxy.Header { name: "X-End", value: "two" }]
+            if args[4] == "invalid-trailer" { req.trailers.push(proxy.Header { name: "Content-Length", value: "5" }) }
+        }
+        provide { curl_transport.Client(move config), Probe } {
+            if args[4] == "serve" {
+                let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+                defer std.sys.Net.close_quiet(move listener)
+                std.sys.Stdio.write_out("${std.sys.Net.local_port(listener)?}\n")?
+                let client = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move client)
+                let ids = std.sync.Atomic.new<u64>(1)
+                proxy.serve_with(client, ids, proxy.Options { max_requests: 2 })
+                return 0
+            }
             for id in 1..3 {
+                if args[4] == "upload" && id == 2 { req.body.push_str("payload") }
                 let ctx = proxy.Context { session: id }
                 let reply = proxy.Transport.round_trip(req, mut ctx) catch {
                     std.sys.IoError { kind, .. } => {

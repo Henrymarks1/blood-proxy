@@ -88,6 +88,14 @@ class Chained(Harness):
             parent.sendall(b"HTTP/1.1 204 No Content\r\n\r\n")
             self.assertIn(b"204 ", read_until(self.client, b"\r\n\r\n"))
 
+    def test_disconnect_closes_stalled_parent(self):
+        self.send("GET http://origin.invalid/slow HTTP/1.1")
+        with closing(self.parent.accept()[0]) as remote:
+            remote.settimeout(2)
+            read_until(remote, b"\r\n\r\n")
+            self.client.close()
+            self.assertEqual(remote.recv(1), b"")
+
     def test_parent_http(self):
         self.send("GET http://origin.invalid/path HTTP/1.1")
         with closing(self.parent.accept()[0]) as parent:
@@ -166,6 +174,35 @@ class Proxy(Harness):
         response = read_until(self.client, b"healthy")
         self.assertIn(b"HTTP/1.1 200 ", response)
         self.assertTrue(response.endswith(b"healthy"))
+
+    def test_disconnect_closes_stalled_origin(self):
+        self.send(f"GET http://127.0.0.1:{self.port}/slow HTTP/1.1")
+        with closing(self.origin.accept()[0]) as remote:
+            remote.settimeout(2)
+            read_until(remote, b"\r\n\r\n")
+            self.client.close()
+            self.assertEqual(remote.recv(1), b"")
+
+    def test_disconnect_monitor_does_not_consume_pipelined_bytes(self):
+        self.send(f"GET http://127.0.0.1:{self.port}/slow HTTP/1.1")
+        with closing(self.origin.accept()[0]) as remote:
+            remote.settimeout(2)
+            read_until(remote, b"\r\n\r\n")
+            self.send("GET http://origin.invalid/blocked HTTP/1.1\r\nConnection: close")
+            remote.sendall(b"HTTP/1.1 204 No Content\r\n\r\n")
+            reply = read_until(self.client, b"blocked")
+            self.assertIn(b"HTTP/1.1 204 ", reply)
+            self.assertIn(b"HTTP/1.1 403 ", reply)
+            self.assertIn(b"forwarded ", self.proc.stdout.readline())
+
+    def test_context_dial_callback_for_upgrade(self):
+        self.send(f"GET http://dial.invalid:{self.port}/chat HTTP/1.1\r\n"
+                  "Connection: Upgrade\r\nUpgrade: tcp")
+        with closing(self.origin.accept()[0]) as remote:
+            remote.settimeout(2)
+            self.assertIn(f"Host: dial.invalid:{self.port}\r\n".encode(), read_until(remote, b"\r\n\r\n"))
+            remote.sendall(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\nready")
+            self.assertIn(b"X-Response-Hook: custom", read_until(self.client, b"ready"))
 
     def test_dial_override_preserves_authority(self):
         self.send(f"GET http://Alias.invalid:{self.port}/ HTTP/1.1")

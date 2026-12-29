@@ -1,9 +1,11 @@
 #include <curl/curl.h>
+#include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 
 struct transfer {
     uint64_t session;
@@ -12,6 +14,10 @@ struct transfer {
     unsigned char *output;
     size_t headers, body, trailers;
     int complete, require_h2;
+    int client;
+    const unsigned char *upload;
+    size_t remaining;
+    const char *request_trailers;
 };
 
 static pthread_key_t pool;
@@ -45,7 +51,42 @@ int32_t bp_cancel(uint64_t id) {
 static int progress(void *data, curl_off_t dt, curl_off_t dn, curl_off_t ut, curl_off_t un) {
     (void)dt; (void)dn; (void)ut; (void)un;
     struct transfer *t = data;
-    return atomic_load(&t->cancelled);
+    if (atomic_load(&t->cancelled)) return 1;
+    if (t->client < 0) return 0;
+    unsigned char byte;
+    ssize_t n = recv(t->client, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+    return n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
+}
+
+static size_t send_body(char *ptr, size_t size, size_t count, void *data) {
+    struct transfer *t = data;
+    size_t n = size * count;
+    if (n > t->remaining) n = t->remaining;
+    if (n) {
+        memcpy(ptr, t->upload, n);
+        t->upload += n;
+        t->remaining -= n;
+    }
+    return n;
+}
+
+static int send_trailers(struct curl_slist **list, void *data) {
+    struct transfer *t = data;
+    char *copy = strdup(t->request_trailers);
+    if (!copy) return CURL_TRAILERFUNC_ABORT;
+    char *state = NULL;
+    for (char *line = strtok_r(copy, "\n", &state); line; line = strtok_r(NULL, "\n", &state)) {
+        struct curl_slist *next = curl_slist_append(*list, line);
+        if (!next) {
+            curl_slist_free_all(*list);
+            *list = NULL;
+            free(copy);
+            return CURL_TRAILERFUNC_ABORT;
+        }
+        *list = next;
+    }
+    free(copy);
+    return CURL_TRAILERFUNC_OK;
 }
 
 static size_t receive_header(char *ptr, size_t size, size_t count, void *data) {
@@ -80,24 +121,31 @@ static size_t receive_body(char *ptr, size_t size, size_t count, void *data) {
 #define SET(option, value) do { result = curl_easy_setopt(c, option, value); if (result) goto done; } while (0)
 
 int32_t bp_fetch(const char *url, const char *method, const char *headers,
+                 const char *request_trailers, int32_t client,
                  const unsigned char *body, size_t length, const char *ca,
                  uint64_t timeout, uint64_t session, int32_t env, int32_t decompress, int32_t h2_trailers,
                  unsigned char *out, size_t capacity, uint64_t *hn, uint64_t *bn, uint64_t *tn) {
     pthread_once(&init, setup);
     if (!ready || capacity < 32768 + 8388608 || timeout == 0 || timeout > 3600000) return -1;
-    CURL *c = pthread_getspecific(pool);
+    int dedicated = *request_trailers != 0;
+    CURL *c = dedicated ? NULL : pthread_getspecific(pool);
     if (!c) {
         c = curl_easy_init();
         if (!c) return -1;
-        if (pthread_setspecific(pool, c)) {
+        if (!dedicated && pthread_setspecific(pool, c)) {
             curl_easy_cleanup(c);
             return -1;
         }
     }
-    struct transfer t = {.session = session, .output = out, .require_h2 = h2_trailers};
+    struct transfer t = {.session = session, .output = out, .require_h2 = h2_trailers,
+                         .client = client, .upload = body, .remaining = length,
+                         .request_trailers = request_trailers};
     struct curl_slist *list = NULL;
     char *copy = strdup(headers);
-    if (!copy) return -1;
+    if (!copy) {
+        if (dedicated) curl_easy_cleanup(c);
+        return -1;
+    }
     CURLcode result = CURLE_OUT_OF_MEMORY;
     char *state = NULL;
     for (char *line = strtok_r(copy, "\n", &state); line; line = strtok_r(NULL, "\n", &state)) {
@@ -125,7 +173,14 @@ int32_t bp_fetch(const char *url, const char *method, const char *headers,
     if (decompress) SET(CURLOPT_ACCEPT_ENCODING, "gzip, deflate");
     SET(CURLOPT_HTTPHEADER, list);
     SET(CURLOPT_CUSTOMREQUEST, method);
-    if (!strcmp(method, "HEAD")) SET(CURLOPT_NOBODY, 1L);
+    if (*request_trailers) {
+        SET(CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
+        SET(CURLOPT_UPLOAD, 1L);
+        SET(CURLOPT_READFUNCTION, send_body);
+        SET(CURLOPT_READDATA, &t);
+        SET(CURLOPT_TRAILERFUNCTION, send_trailers);
+        SET(CURLOPT_TRAILERDATA, &t);
+    } else if (!strcmp(method, "HEAD")) SET(CURLOPT_NOBODY, 1L);
     else if (length || !strcmp(method, "POST") || !strcmp(method, "PUT")) {
         SET(CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)length);
         SET(CURLOPT_POSTFIELDS, length ? (const char *)body : "");
@@ -151,7 +206,8 @@ int32_t bp_fetch(const char *url, const char *method, const char *headers,
     *bn = t.body;
     *tn = t.trailers;
 done:
-    curl_easy_reset(c);
+    if (dedicated) curl_easy_cleanup(c);
+    else curl_easy_reset(c);
     curl_slist_free_all(list);
     free(copy);
     return (int32_t)result;

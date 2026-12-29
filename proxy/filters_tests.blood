@@ -59,6 +59,23 @@ test "charset honors MIME quoting and rejects malformed parameters" {
     assert charset(new_response(200, "bad type; charset=utf-8", "")) == ""
 }
 
+test "extended charset values follow encoding, precedence and numbered segments" {
+    assert charset(new_response(200, "text/plain; charset=ascii; charset*=UTF-8'en'UTF%2D8", "")) == "UTF-8"
+    assert charset(new_response(200, "text/plain; charset*=us-ascii''a+b", "")) == "a+b"
+    assert charset(new_response(200, "text/plain; charset*1*=%2D8; charset*0*=UTF-8''UTF", "")) == "UTF-8"
+    assert charset(new_response(200, "text/plain; charset*0=UTF; charset*1=-8; charset*3=unused", "")) == "UTF-8"
+    assert charset(new_response(200, "text/plain; charset=ascii; charset*=unknown''bad", "")) == "ascii"
+    assert charset(new_response(200, "text/plain; charset=ascii; charset*=utf-8''%zz", "")) == "ascii"
+    assert charset(new_response(200, "text/plain; charset=ascii; name=a; name=b", "")) == ""
+}
+
+test "literal plus in URL paths is not form encoded" {
+    let req = sample()
+    req.path = "/a+b%20c?q=a+b"
+    assert url_is(req, ["/a+b c"])
+    assert !url_is(req, ["/a b c"])
+}
+
 test "response rules reuse request conditions against current context" {
     let req = sample()
     let ctx = Context { session: 1 }

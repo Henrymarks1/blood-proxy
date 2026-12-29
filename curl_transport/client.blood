@@ -9,7 +9,7 @@ pub struct Config {
 }
 
 pub shareable extern service Native {
-    fn fetch(url: std.ffi.CStr, method: std.ffi.CStr, headers: std.ffi.CStr, data: [u8], ca: std.ffi.CStr,
+    fn fetch(url: std.ffi.CStr, method: std.ffi.CStr, headers: std.ffi.CStr, trailers: std.ffi.CStr, client: i32, data: [u8], ca: std.ffi.CStr,
         timeout: u64, session: u64, env: i32, decompress: i32, h2_trailers: i32, mut output: [u8], mut hn: u64, mut bn: u64, mut tn: u64) -> i32 = "bp_fetch"
     fn cancel(id: u64) -> i32 = "bp_cancel"
 }
@@ -27,9 +27,13 @@ priv fn c_string(value: str) -> std.ffi.CStr needs { std.mem.Arena } fails { std
 }
 
 pub fn fetch(req: proxy.Request, session: u64, config: Config) -> proxy.Response needs { Native } fails { std.sys.IoError } {
+    transfer(req, session, config, -1)?
+}
+
+priv fn transfer(req: proxy.Request, session: u64, config: Config, client: i32) -> proxy.Response needs { Native } fails { std.sys.IoError } {
     if req.dial_target is .Some(_) { fail invalid() }
     if config.h2_trailers && !config.https { fail invalid() }
-    if !req.path.starts_with("/") || req.path.contains("#") || req.method.is_empty() || !req.trailers.is_empty() { fail invalid() }
+    if !req.path.starts_with("/") || req.path.contains("#") || req.method.is_empty() { fail invalid() }
     for i in 0..req.method.len() {
         let b = req.method.byte(i)
         if !std.text.is_ascii_alpha(b) && b != '-' { fail invalid() }
@@ -40,6 +44,21 @@ pub fn fetch(req: proxy.Request, session: u64, config: Config) -> proxy.Response
     let url = "$scheme://$host:${d.port}${req.path}"
     let decode = !req.keep_accept_encoding && req.method != "HEAD" && proxy.header(req.headers, "Range").is_empty()
     let headers = "Expect:\n"
+    let trailers = ""
+    if !req.trailers.is_empty() {
+        if config.h2_trailers || req.method == "HEAD" { fail invalid() }
+        let names: Vec<str> = []
+        for field in req.trailers {
+            if field.name.contains(":") || field.name.contains("\r") || field.name.contains("\n") ||
+                field.value.contains("\r") || field.value.contains("\n") { fail invalid() }
+            trailers.push("${field.name}: ${field.value}\r\n")
+            if trailers.len() > 32768 { fail invalid() }
+            names.push(field.name.clone())
+        }
+        let _validated = proxy.trailers_from_transport(trailers)?
+        trailers = trailers.replace("\r\n", "\n")
+        headers.push("Transfer-Encoding: chunked\nTrailer: ${std.text.join(names, ", ")}\n")
+    }
     for h in req.headers {
         if !proxy.end_to_end(h.name) || (!req.keep_accept_encoding && std.text.ascii_lower_str(h.name) == "accept-encoding") { continue }
         if h.name.contains("\r") || h.name.contains("\n") || h.name.contains(":") || h.value.contains("\r") || h.value.contains("\n") { fail invalid() }
@@ -51,7 +70,7 @@ pub fn fetch(req: proxy.Request, session: u64, config: Config) -> proxy.Response
     let bn: u64 = 0
     let tn: u64 = 0
     let rc = provide { std.mem.Arena } {
-        Native.fetch(c_string(url)?, c_string(req.method)?, c_string(headers)?, req.body.view_of(), c_string(config.ca_file)?,
+        Native.fetch(c_string(url)?, c_string(req.method)?, c_string(headers)?, c_string(trailers)?, client, req.body.view_of(), c_string(config.ca_file)?,
             config.timeout_ms, session, if config.environment_proxy { 1 } else { 0 }, if decode { 1 } else { 0 },
             if config.h2_trailers { 1 } else { 0 }, mut buf.slice_mut(0, 8421376), mut hn, mut bn, mut tn)
     }
@@ -76,6 +95,9 @@ pub layer Client(move config: Config): proxy.Transport needs { Native, std.sys.N
     }
     fn round_trip(req: proxy.Request, mut ctx: proxy.Context) -> proxy.Response fails { std.sys.IoError } {
         fetch(req, ctx.session, config)?
+    }
+    fn round_trip_with_client(req: proxy.Request, mut ctx: proxy.Context, client: std.os.Fd) -> proxy.Response fails { std.sys.IoError } {
+        transfer(req, ctx.session, config, client.borrow().raw_fd())?
     }
     fn hijack(_client: std.os.Fd, _early: std.bytes.Bytes, _ctx: proxy.Context) fails { std.sys.IoError } {
         fail invalid()

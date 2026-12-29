@@ -84,7 +84,7 @@ priv fn serve(client: std.os.Fd, mut ctx: Context, mut ev: Event, mut pending: s
             .Accept => ()
         }
         ev.outcome = "upstream_error"
-        let upstream = Transport.dial(target) catch {
+        let upstream = Transport.dial_with(target, ctx) catch {
             std.sys.IoError { kind, .. } => {
                 ctx.transport_error = .Some(kind)
                 if options.connection_error is .Some(handler) {
@@ -157,7 +157,7 @@ priv fn serve(client: std.os.Fd, mut ctx: Context, mut ev: Event, mut pending: s
         }
         .None => {
             ev.outcome = "forwarded"
-            let reply = Transport.round_trip(req, mut ctx) catch {
+            let reply = Transport.round_trip_with_client(req, mut ctx, client) catch {
                 std.sys.IoError { kind, .. } => {
                     ev.outcome = "upstream_error"
                     ctx.transport_error = .Some(kind)
