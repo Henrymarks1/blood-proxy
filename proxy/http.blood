@@ -7,6 +7,8 @@ priv struct Head {
     chunked: bool
     expect_continue: bool
     authorization: str
+    close: bool
+    keep_alive: bool
     rest: std.bytes.Bytes
 }
 
@@ -114,15 +116,21 @@ priv fn parse(text: str, move rest: std.bytes.Bytes) -> Head fails { std.sys.IoE
         if !skip.contains(h.name) { kept.push(h.clone()) }
     }
     if chunked && length is .Some(_) { fail invalid() }
-    Head { line: lines[0].clone(), headers: kept, length, rest, chunked, expect_continue, authorization }
+    Head { line: lines[0].clone(), headers: kept, length, rest, chunked, expect_continue, authorization,
+        close: skip.contains("close"), keep_alive: skip.contains("keep-alive") }
 }
 
 priv fn read_head(fd: std.os.Fd) -> Head needs { std.sys.Net } fails { std.sys.IoError } {
+    read_head_from(fd, std.bytes.Bytes.new())?
+}
+
+priv fn read_head_from(fd: std.os.Fd, initial: std.bytes.Bytes) -> Head needs { std.sys.Net } fails { std.sys.IoError } {
     let buf = std.bytes.Bytes.new()
+    buf.push_bytes(initial.view_of())
     let i: u64 = 3
-    while buf.len() < 32768 {
-        if std.sys.Net.recv_upto(fd, mut buf, 4096)? == 0 { fail invalid() }
+    loop {
         while i < buf.len() {
+            if i >= 32768 { fail invalid() }
             if buf.byte(i) == 10 && buf.byte(i - 1) == 13 && buf.byte(i - 2) == 10 && buf.byte(i - 3) == 13 {
                 let text = std.text.from_utf8_slice(buf.view_of()[0..i - 3]) ?? ""
                 if text.is_empty() { fail invalid() }
@@ -132,16 +140,36 @@ priv fn read_head(fd: std.os.Fd) -> Head needs { std.sys.Net } fails { std.sys.I
             }
             i += 1
         }
+        if std.sys.Net.recv_upto(fd, mut buf, 4096)? == 0 { fail invalid() }
     }
-    fail invalid()
 }
 
-priv fn fields(headers: Vec<Header>, length: Option<u64>) -> str {
-    let out = "Connection: close\r\n"
+priv fn fields(headers: Vec<Header>, length: Option<u64>, connection: str, trailers: Vec<Header>) -> str {
+    let out = connection.clone()
     for h in headers {
         if !reserved(std.text.ascii_lower_str(h.name)) { out.push("${h.name}: ${h.value}\r\n") }
     }
-    if length is .Some(n) { out.push("Content-Length: $n\r\n") }
+    if !trailers.is_empty() {
+        let names: Vec<str> = []
+        for h in trailers { names.push(h.name.clone()) }
+        out.push("Transfer-Encoding: chunked\r\nTrailer: ${std.text.join(names, ", ")}\r\n")
+    } else if length is .Some(n) { out.push("Content-Length: $n\r\n") }
     out.push("\r\n")
     out
+}
+
+priv fn write_payload(fd: std.os.Fd, data: std.bytes.Bytes, trailers: Vec<Header>) needs { std.sys.Net } fails { std.sys.IoError } {
+    if trailers.is_empty() {
+        if !data.is_empty() { std.sys.Net.send(fd, data.view_of())? }
+        return
+    }
+    if !data.is_empty() {
+        std.sys.Net.send(fd, std.bytes.of_str("${std.text.fmt_hex_u64(data.len(), 1)}\r\n"))?
+        std.sys.Net.send(fd, data.view_of())?
+        std.sys.Net.send(fd, std.bytes.of_str("\r\n"))?
+    }
+    let tail = "0\r\n"
+    for h in trailers { tail.push("${h.name}: ${h.value}\r\n") }
+    tail.push("\r\n")
+    std.sys.Net.send(fd, std.bytes.of_str(tail))?
 }

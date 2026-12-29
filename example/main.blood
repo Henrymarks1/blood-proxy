@@ -58,7 +58,7 @@ priv fn worker(listener: std.os.Fd, next: Option<proxy.Destination>, ids: std.sy
     provide { Demo, Routes(move route) } {
         loop {
             let client = std.sys.Net.accept(listener)?
-            proxy.handle(client, ids.fetch_add(1, .Relaxed))
+            proxy.serve_connection(client, ids)
             std.sys.Net.close_quiet(move client)
         }
     }

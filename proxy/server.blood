@@ -39,12 +39,14 @@ priv fn tunnel(client: std.os.Fd, upstream: std.os.Fd, early: std.bytes.Bytes, m
     }
 }
 
-priv fn serve(client: std.os.Fd, mut ctx: Context, mut ev: Event) needs { Hooks, Transport, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
-    let h = read_head(client)?
+priv fn serve(client: std.os.Fd, mut ctx: Context, mut ev: Event, mut pending: std.bytes.Bytes, mut again: bool) needs { Hooks, Transport, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let h = read_head_from(client, pending)?
+    pending.clear()
     ctx.proxy_authorization = h.authorization.clone()
     let line = h.line.split(" ")
     if line.len() != 3 || (line[2] != "HTTP/1.1" && line[2] != "HTTP/1.0") { fail invalid() }
     if line[0] == "CONNECT" {
+        again = false
         let target = destination(line[1], true)?
         ctx.connect_target = .Some(target.clone())
         let action = Hooks.connect(target, mut ctx).clone()
@@ -76,8 +78,9 @@ priv fn serve(client: std.os.Fd, mut ctx: Context, mut ev: Event) needs { Hooks,
         return
     }
     let req = request(line, h.headers)?
+    again = again && !h.close && (line[2] == "HTTP/1.1" || h.keep_alive)
     if h.expect_continue { std.sys.Net.send(client, std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n"))? }
-    req.body = body(client, h, false)?
+    req.body = body(client, h, false, mut pending, mut req.trailers)?
     let decision = Hooks.request(mut req, mut ctx)
     ctx.proxy_authorization = ""
     let res = match decision {
@@ -102,23 +105,40 @@ priv fn serve(client: std.os.Fd, mut ctx: Context, mut ev: Event) needs { Hooks,
     let empty = res.status == 204 || res.status == 304
     let length: Option<u64> = if empty { .None } else { .Some(res.body.len()) }
     if line[0] == "HEAD" && !empty && res.body.is_empty() { length = res.head_length }
-    let wire = "${line[2]} ${res.status} \r\n${fields(res.headers, length)}"
+    if empty || line[0] == "HEAD" || line[2] == "HTTP/1.0" { res.trailers.clear() }
+    let conn = if again { "Connection: keep-alive\r\n" } else { "Connection: close\r\n" }
+    let wire = "${line[2]} ${res.status} \r\n${fields(res.headers, length, conn, res.trailers)}"
     let outcome = ev.outcome.clone()
     ev.outcome = "write_error"
     std.sys.Net.send(client, std.bytes.of_str(wire))?
-    if !empty && line[0] != "HEAD" && !res.body.is_empty() {
-        std.sys.Net.send(client, res.body.view_of())?
+    if !empty && line[0] != "HEAD" {
+        write_payload(client, res.body, res.trailers)?
         ev.received = res.body.len()
     }
     ev.outcome = outcome
 }
 
 pub fn handle(client: std.os.Fd, session: u64) needs { Hooks, Transport, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let pending = std.bytes.Bytes.new()
+    let _again = transaction(client, session, mut pending, false)
+}
+
+pub fn serve_connection(client: std.os.Fd, ids: std.sync.Atomic<u64>) needs { Hooks, Transport, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let pending = std.bytes.Bytes.new()
+    loop {
+        if pending.is_empty() && (std.sys.Net.recv_upto(client, mut pending, 4096) ?? 0) == 0 { return }
+        if !transaction(client, ids.fetch_add(1, .Relaxed), mut pending, true) { return }
+    }
+}
+
+priv fn transaction(client: std.os.Fd, session: u64, mut pending: std.bytes.Bytes, persistent: bool) -> bool needs { Hooks, Transport, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let start = std.sys.Clock.now()
     let ctx = Context { session }
     let ev = Event {}
-    serve(client, mut ctx, mut ev) catch {
+    let again = persistent
+    serve(client, mut ctx, mut ev, mut pending, mut again) catch {
         std.sys.IoError { .. } => {
+            again = false
             if ev.outcome == "invalid" || ev.outcome == "upstream_error" {
                 let status = if ev.outcome == "invalid" { "400 Bad Request" } else { "502 Bad Gateway" }
                 std.sys.Net.send(client, std.bytes.of_str("HTTP/1.1 $status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")) ?? ()
@@ -128,4 +148,5 @@ pub fn handle(client: std.os.Fd, session: u64) needs { Hooks, Transport, std.sys
     ev.elapsed_ns = std.sys.Clock.now() - start
     ctx.proxy_authorization = ""
     Hooks.complete(ctx, ev)
+    again
 }

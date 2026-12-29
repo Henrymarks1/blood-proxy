@@ -172,7 +172,7 @@ class Proxy(Harness):
         self.assertIn(b"400 ", self.client.recv(1024))
 
     def test_head(self):
-        self.send(f"HEAD http://127.0.0.1:{self.port} HTTP/1.1")
+        self.send(f"HEAD http://127.0.0.1:{self.port} HTTP/1.1\r\nConnection: close")
         with closing(self.origin.accept()[0]) as remote:
             remote.settimeout(2)
             read_until(remote, b"\r\n\r\n")
@@ -180,6 +180,30 @@ class Proxy(Harness):
             reply = read_until(self.client, b"never")
             self.assertIn(b"Content-Length: 123", reply)
             self.assertTrue(reply.endswith(b"\r\n\r\n"))
+
+    def test_pipeline_after_body(self):
+        self.send(f"POST http://127.0.0.1:{self.port}/blocked HTTP/1.1\r\nContent-Length: 3",
+                  b"abcGET http://origin.invalid/blocked HTTP/1.1\r\nConnection: close\r\n\r\n")
+        data = read_until(self.client, b"never")
+        self.assertEqual(data.count(b"HTTP/1.1 403 "), 2)
+        self.assertIn(b"Connection: keep-alive", data)
+        self.assertIn(b"Connection: close", data)
+        self.assertIn(b"synthetic ", self.proc.stdout.readline())
+
+    def test_trailers(self):
+        self.send(f"POST http://127.0.0.1:{self.port}/ HTTP/1.1\r\n"
+                  "Transfer-Encoding: chunked\r\nTrailer: X-End",
+                  b"1\r\nx\r\n0\r\nX-End: sent\r\n\r\n")
+        with closing(self.origin.accept()[0]) as remote:
+            remote.settimeout(2)
+            req = read_until(remote, b"x-end: sent\r\n\r\n")
+            self.assertIn(b"1\r\nx\r\n0\r\nx-end: sent", req)
+            remote.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
+                           b"Trailer: Grpc-Status\r\n\r\nb\r\nhello world\r\n0\r\n"
+                           b"Grpc-Status: 0\r\nX-Late-Trailer: abc\r\n\r\n")
+            data = read_until(self.client, b"x-late-trailer: abc\r\n\r\n")
+            self.assertIn(b"Transfer-Encoding: chunked", data)
+            self.assertIn(b"hello world\r\n0\r\ngrpc-status: 0\r\nx-late-trailer: abc\r\n\r\n", data)
 
     def test_forward(self):
         self.send(f"POST http://127.0.0.1:{self.port}/abc?q=1 HTTP/1.1\r\n"

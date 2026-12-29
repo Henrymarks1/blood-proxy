@@ -6,14 +6,36 @@ priv fn ensure_bytes(fd: std.os.Fd, mut wire: std.bytes.Bytes, end: u64) needs {
     }
 }
 
-priv fn decode_chunks(fd: std.os.Fd, initial: std.bytes.Bytes) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError } {
+priv fn read_trailers(fd: std.os.Fd, mut wire: std.bytes.Bytes, start: u64, mut pending: std.bytes.Bytes) -> Vec<Header> needs { std.sys.Net } fails { std.sys.IoError } {
+    let pos = start
+    let line = start
+    loop {
+        if pos - start > 32768 { fail invalid() }
+        ensure_bytes(fd, mut wire, pos + 2)?
+        if wire.byte(pos) == 13 && wire.byte(pos + 1) == 10 {
+            if line == pos {
+                pending.push_bytes(wire.view_of()[pos + 2..wire.len()])
+                if pos == start { return [] }
+                let text = std.text.from_utf8_slice(wire.view_of()[start..pos - 2]) ?? ""
+                if text.is_empty() { fail invalid() }
+                let h = parse("trailers\r\n$text", std.bytes.Bytes.new())?
+                if h.headers.len() != text.split("\r\n").len() { fail invalid() }
+                return h.headers
+            }
+            pos += 2
+            line = pos
+        } else { pos += 1 }
+    }
+}
+
+priv fn decode_chunks(fd: std.os.Fd, initial: std.bytes.Bytes, mut pending: std.bytes.Bytes, mut trailers: Vec<Header>) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError } {
     let wire = std.bytes.Bytes.new()
     wire.push_bytes(initial.view_of())
     let out = std.bytes.Bytes.new()
     let pos: u64 = 0
     loop {
         let start = pos
-        while true {
+        loop {
             if pos - start >= 4096 || pos > 9437184 { fail invalid() }
             ensure_bytes(fd, mut wire, pos + 2)?
             if wire.byte(pos) == 13 && wire.byte(pos + 1) == 10 { break }
@@ -28,10 +50,13 @@ priv fn decode_chunks(fd: std.os.Fd, initial: std.bytes.Bytes) -> std.bytes.Byte
         let n = std.num.parse_u64_radix(size, 16) ?? std.u64.MAX
         if n > 8388608 - out.len() { fail invalid() }
         pos += 2
+        if n == 0 {
+            trailers = read_trailers(fd, mut wire, pos, mut pending)?
+            return out
+        }
         let end = pos + n
         ensure_bytes(fd, mut wire, end + 2)?
         if wire.byte(end) != 13 || wire.byte(end + 1) != 10 { fail invalid() }
-        if n == 0 { return out }
         out.push_bytes(wire.view_of()[pos..end])
         pos = end + 2
     }
