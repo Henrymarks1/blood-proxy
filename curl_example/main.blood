@@ -24,6 +24,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             https: args[0] == "https"
             ca_file: args[3].clone()
             environment_proxy: args[4] == "env"
+            h2_trailers: args[4] == "h2-trailers"
             timeout_ms: std.num.parse_u64(args[5]) ?? 0
         }
         let req = proxy.Request {
@@ -50,6 +51,9 @@ pub fn main() -> u8 fails { std.sys.IoError } {
                 let text = reply.body.to_str() ?? ""
                 let encoding = proxy.header(reply.headers, "Content-Encoding")
                 std.sys.Stdio.write_out("${reply.status}:$encoding:$text\n")?
+                for trailer in reply.trailers {
+                    std.sys.Stdio.write_out("${trailer.name}: ${trailer.value}\n")?
+                }
             }
         }
         0

@@ -5,11 +5,12 @@ pub struct Config {
     pub ca_file: str = ""
     pub timeout_ms: u64 = 30000
     pub environment_proxy: bool = false
+    pub h2_trailers: bool = false
 }
 
 pub shareable extern service Native {
     fn fetch(url: std.ffi.CStr, method: std.ffi.CStr, headers: std.ffi.CStr, data: [u8], ca: std.ffi.CStr,
-        timeout: u64, session: u64, env: i32, decompress: i32, mut output: [u8], mut hn: u64, mut bn: u64) -> i32 = "bp_fetch"
+        timeout: u64, session: u64, env: i32, decompress: i32, h2_trailers: i32, mut output: [u8], mut hn: u64, mut bn: u64, mut tn: u64) -> i32 = "bp_fetch"
     fn cancel(id: u64) -> i32 = "bp_cancel"
 }
 
@@ -26,6 +27,7 @@ priv fn c_string(value: str) -> std.ffi.CStr needs { std.mem.Arena } fails { std
 }
 
 pub fn fetch(req: proxy.Request, session: u64, config: Config) -> proxy.Response needs { Native } fails { std.sys.IoError } {
+    if config.h2_trailers && !config.https { fail invalid() }
     if !req.path.starts_with("/") || req.path.contains("#") || req.method.is_empty() || !req.trailers.is_empty() { fail invalid() }
     for i in 0..req.method.len() {
         let b = req.method.byte(i)
@@ -46,18 +48,24 @@ pub fn fetch(req: proxy.Request, session: u64, config: Config) -> proxy.Response
     let buf = std.bytes.Bytes.zeroed(8421376)
     let hn: u64 = 0
     let bn: u64 = 0
+    let tn: u64 = 0
     let rc = provide { std.mem.Arena } {
         Native.fetch(c_string(url)?, c_string(req.method)?, c_string(headers)?, req.body.view_of(), c_string(config.ca_file)?,
             config.timeout_ms, session, if config.environment_proxy { 1 } else { 0 }, if decode { 1 } else { 0 },
-            mut buf.slice_mut(0, 8421376), mut hn, mut bn)
+            if config.h2_trailers { 1 } else { 0 }, mut buf.slice_mut(0, 8421376), mut hn, mut bn, mut tn)
     }
     if rc == 28 { fail std.sys.IoError { kind: .TimedOut, path: "" } }
     if rc != 0 { fail std.sys.IoError { kind: .Other(rc), path: "" } }
-    if hn > 32768 || bn > 8388608 { fail invalid() }
+    if hn > 32768 || tn > 32768 - hn || bn > 8388608 { fail invalid() }
     let head = std.text.from_utf8_slice(buf.view_of()[0..hn]) ?? ""
     let data = std.bytes.Bytes.new()
     data.push_bytes(buf.view_of()[32768..32768 + bn])
-    proxy.response_from_transport(head, move data, decode)?
+    let reply = proxy.response_from_transport(head, move data, decode)?
+    if tn > 0 {
+        let tail = std.text.from_utf8_slice(buf.view_of()[hn..hn + tn]) catch { std.Malformed { .. } => fail invalid() }
+        reply.trailers = proxy.trailers_from_transport(tail)?
+    }
+    reply
 }
 
 pub layer Client(move config: Config): proxy.Transport needs { Native, std.sys.Net, std.sys.Dns } {

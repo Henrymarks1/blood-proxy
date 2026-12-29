@@ -10,8 +10,8 @@ struct transfer {
     atomic_int cancelled;
     struct transfer *next;
     unsigned char *output;
-    size_t headers, body;
-    int complete;
+    size_t headers, body, trailers;
+    int complete, require_h2;
 };
 
 static pthread_key_t pool;
@@ -52,12 +52,17 @@ static size_t receive_header(char *ptr, size_t size, size_t count, void *data) {
     struct transfer *t = data;
     size_t n = size * count;
     if (n >= 5 && !memcmp(ptr, "HTTP/", 5)) {
+        if (t->require_h2 && (n < 7 || memcmp(ptr, "HTTP/2 ", 7))) return 0;
         t->headers = 0;
+        t->trailers = 0;
         t->complete = 0;
     }
-    if (t->complete) return n;
-    if (n > 32768 - t->headers) return 0;
-    memcpy(t->output + t->headers, ptr, n);
+    if (n > 32768 - t->headers - t->trailers) return 0;
+    memcpy(t->output + t->headers + t->trailers, ptr, n);
+    if (t->complete) {
+        t->trailers += n;
+        return n;
+    }
     t->headers += n;
     if (n == 2 && !memcmp(ptr, "\r\n", 2)) t->complete = 1;
     return n;
@@ -76,8 +81,8 @@ static size_t receive_body(char *ptr, size_t size, size_t count, void *data) {
 
 int32_t bp_fetch(const char *url, const char *method, const char *headers,
                  const unsigned char *body, size_t length, const char *ca,
-                 uint64_t timeout, uint64_t session, int32_t env, int32_t decompress,
-                 unsigned char *out, size_t capacity, uint64_t *hn, uint64_t *bn) {
+                 uint64_t timeout, uint64_t session, int32_t env, int32_t decompress, int32_t h2_trailers,
+                 unsigned char *out, size_t capacity, uint64_t *hn, uint64_t *bn, uint64_t *tn) {
     pthread_once(&init, setup);
     if (!ready || capacity < 32768 + 8388608 || timeout == 0 || timeout > 3600000) return -1;
     CURL *c = pthread_getspecific(pool);
@@ -89,7 +94,7 @@ int32_t bp_fetch(const char *url, const char *method, const char *headers,
             return -1;
         }
     }
-    struct transfer t = {.session = session, .output = out};
+    struct transfer t = {.session = session, .output = out, .require_h2 = h2_trailers};
     struct curl_slist *list = NULL;
     char *copy = strdup(headers);
     if (!copy) return -1;
@@ -111,6 +116,10 @@ int32_t bp_fetch(const char *url, const char *method, const char *headers,
     SET(CURLOPT_SSL_VERIFYHOST, 2L);
     SET(CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L);
     SET(CURLOPT_MAXCONNECTS, 16L);
+    if (h2_trailers) {
+        SET(CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_2TLS);
+        SET(CURLOPT_IGNORE_CONTENT_LENGTH, 1L);
+    }
     if (*ca) SET(CURLOPT_CAINFO, ca);
     if (!env) SET(CURLOPT_PROXY, "");
     if (decompress) SET(CURLOPT_ACCEPT_ENCODING, "gzip, deflate");
@@ -140,6 +149,7 @@ int32_t bp_fetch(const char *url, const char *method, const char *headers,
     pthread_mutex_unlock(&lock);
     *hn = t.headers;
     *bn = t.body;
+    *tn = t.trailers;
 done:
     curl_easy_reset(c);
     curl_slist_free_all(list);

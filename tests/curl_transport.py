@@ -20,6 +20,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.server.release.wait(5)
             self.close_connection = True
             return
+        if self.server.trailers:
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Trailer", "Grpc-Status")
+            self.end_headers()
+            self.wfile.write(b"4\r\ndata\r\n0\r\nGrpc-Status: 0\r\nX-Late: done\r\n\r\n")
+            return
         data = gzip.compress(b"decoded")
         self.send_response(200)
         self.send_header("Content-Encoding", "gzip")
@@ -55,6 +62,7 @@ class Transport(unittest.TestCase):
         self.server.paths = []
         self.server.encodings = []
         self.server.stall = False
+        self.server.trailers = False
         self.server.release = threading.Event()
         self.addCleanup(self.server.server_close)
         self.port = self.server.server_port
@@ -91,6 +99,12 @@ class Transport(unittest.TestCase):
         self.fetch("https", "127.0.0.1", ca=self.cert, expected=1)
         self.assertEqual(self.server.paths, [])
         self.assertEqual(self.fetch("https", "localhost", ca=self.cert), b"200::decoded\n" * 2)
+        self.fetch("https", "localhost", ca=self.cert, mode="h2-trailers", expected=1)
+
+    def test_chunked_trailers(self):
+        self.server.trailers = True
+        self.start()
+        self.assertEqual(self.fetch(), b"200::data\ngrpc-status: 0\nx-late: done\n" * 2)
 
     def test_http2(self):
         binary = str(pathlib.Path(self.key).with_name("h2_origin"))
@@ -99,8 +113,12 @@ class Transport(unittest.TestCase):
         with subprocess.Popen([binary, self.cert, self.key], stdout=subprocess.PIPE) as origin:
             try:
                 port = int(origin.stdout.readline())
-                self.assertEqual(self.fetch("https", "localhost", ca=self.cert, port=port),
-                                 b"200::HTTP/2.0\n" * 2)
+                normal = self.fetch("https", "localhost", ca=self.cert, port=port)
+                self.assertEqual(normal.count(b"200::HTTP/2.0\n"), 2)
+                result = self.fetch("https", "localhost", ca=self.cert, port=port, mode="h2-trailers")
+                self.assertEqual(result.count(b"200::HTTP/2.0\n"), 2)
+                self.assertEqual(result.count(b"grpc-status: 0\n"), 2)
+                self.assertEqual(result.count(b"x-late: done\n"), 2)
             finally:
                 origin.terminate()
 
