@@ -1,0 +1,36 @@
+namespace example
+
+priv layer Demo: proxy.Hooks needs { std.sys.Stdio } {
+    fn request(mut req: proxy.Request, mut ctx: proxy.Context) -> Option<proxy.Response> {
+        ctx.user_data = "yes"
+        if req.path == "/blocked" { return .Some(proxy.text_response(403, "blocked")) }
+        req.headers.push(proxy.Header { name: "X-Request-Hook", value: "yes" })
+        .None
+    }
+
+    fn response(_req: proxy.Request, mut res: proxy.Response, mut ctx: proxy.Context) {
+        res.headers.push(proxy.Header { name: "X-Response-Hook", value: ctx.user_data.clone() })
+    }
+
+    fn connect(target: proxy.Destination, mut _ctx: proxy.Context) -> proxy.ConnectAction {
+        if target.host == "127.0.0.1" { .Accept } else { .Reject }
+    }
+
+    fn complete(_ctx: proxy.Context, event: proxy.Event) {
+        std.sys.Stdio.write_out("${event.outcome} sent=${event.sent} received=${event.received} ns=${event.elapsed_ns}\n") ?? ()
+    }
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, Demo, proxy.Direct } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(8899), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let id: u64 = 0
+        loop {
+            let client = std.sys.Net.accept(listener)?
+            id += 1
+            proxy.handle(client, id)
+            std.sys.Net.close_quiet(move client)
+        }
+    }
+}

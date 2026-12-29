@@ -1,0 +1,39 @@
+namespace proxy
+
+pub struct Destination { pub host: str, pub port: u16 }
+pub struct Header { pub name: str, pub value: str }
+pub struct Request {
+    pub method: str
+    pub destination: Destination
+    pub path: str
+    pub headers: Vec<Header>
+    pub body: std.bytes.Bytes
+}
+pub struct Response { pub status: u16, pub headers: Vec<Header>, pub body: std.bytes.Bytes }
+pub enum ConnectAction { Accept, Reject, Redirect { target: Destination }, Hijack }
+pub struct Context { pub session: u64, pub user_data: str = "" }
+pub struct Event {
+    pub outcome: str = "invalid"
+    pub sent: u64 = 0
+    pub received: u64 = 0
+    pub elapsed_ns: u64 = 0
+}
+
+pub service Hooks {
+    fn request(mut req: Request, mut ctx: Context) -> Option<Response>
+    fn response(req: Request, mut res: Response, mut ctx: Context)
+    fn connect(target: Destination, mut ctx: Context) -> ConnectAction
+    fn complete(ctx: Context, event: Event)
+}
+
+pub service Transport {
+    fn round_trip(req: Request, mut ctx: Context) -> Response fails { std.sys.IoError }
+    fn dial(target: Destination) -> std.os.Fd from {} fails { std.sys.IoError }
+    fn hijack(client: std.os.Fd, early: std.bytes.Bytes, ctx: Context) fails { std.sys.IoError }
+}
+
+pub fn text_response(status: u16, text: str) -> Response {
+    let body = std.bytes.Bytes.new()
+    body.push_str(text)
+    Response { status, headers: [Header { name: "Content-Type", value: "text/plain; charset=utf-8" }], body }
+}

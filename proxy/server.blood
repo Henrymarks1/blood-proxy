@@ -1,0 +1,111 @@
+namespace proxy
+
+priv fn close_poll(mut p: std.sys.Poller) needs { std.sys.Poll } {
+    std.sys.Poll.close(mut p) ?? ()
+}
+
+priv fn pipe(src: std.os.Fd, dst: std.os.Fd, mut count: u64, mut p: std.sys.Poller) -> bool needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    let n = std.sys.Net.recv_upto(src, mut data, 16384)?
+    if n == 0 {
+        std.sys.Poll.deregister_fd(mut p, src.borrow())?
+        std.sys.Net.shutdown_write(dst)?
+        return false
+    }
+    std.sys.Net.send(dst, data.view_of())?
+    count += n
+    true
+}
+
+priv fn tunnel(client: std.os.Fd, upstream: std.os.Fd, early: std.bytes.Bytes, mut ev: Event) needs { std.sys.Poll, std.sys.Net } fails { std.sys.IoError } {
+    if !early.is_empty() {
+        std.sys.Net.send(upstream, early.view_of())?
+        ev.sent += early.len()
+    }
+    let p = std.sys.Poll.open()?
+    defer close_poll(mut p)
+    let read = std.sys.Interest.of(.Readable)
+    std.sys.Poll.register_fd(mut p, client.borrow(), std.sys.Token { raw: 1 }, read)?
+    std.sys.Poll.register_fd(mut p, upstream.borrow(), std.sys.Token { raw: 2 }, read)?
+    let a = true
+    let b = true
+    while a || b {
+        let events: Vec<std.sys.PollEvent> = []
+        if std.sys.Poll.wait(mut p, mut events, .Some(60000000000))? == 0 { fail invalid() }
+        for e in events {
+            if e.token.raw == 1 && a { a = pipe(client, upstream, mut ev.sent, mut p)? }
+            if e.token.raw == 2 && b { b = pipe(upstream, client, mut ev.received, mut p)? }
+        }
+    }
+}
+
+priv fn serve(client: std.os.Fd, mut ctx: Context, mut ev: Event) needs { Hooks, Transport, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let h = read_head(client)?
+    let line = h.line.split(" ")
+    if line.len() != 3 || (line[2] != "HTTP/1.1" && line[2] != "HTTP/1.0") { fail invalid() }
+    if line[0] == "CONNECT" {
+        let target = destination(line[1], true)?
+        match Hooks.connect(target, mut ctx) {
+            .Reject => {
+                ev.outcome = "denied"
+                std.sys.Net.send(client, std.bytes.of_str("${line[2]} 403 Forbidden\r\nContent-Length: 0\r\n\r\n"))?
+                return
+            }
+            .Redirect(to) => { target = to }
+            .Hijack => {
+                ev.outcome = "hijack"
+                Transport.hijack(client, h.rest, ctx)?
+                return
+            }
+            .Accept => ()
+        }
+        ev.outcome = "upstream_error"
+        let upstream = Transport.dial(target)?
+        defer std.sys.Net.close_quiet(move upstream)
+        ev.outcome = "relay_error"
+        std.sys.Net.send(client, std.bytes.of_str("${line[2]} 200 Connection Established\r\n\r\n"))?
+        tunnel(client, upstream, h.rest, mut ev)?
+        ev.outcome = "tunnel"
+        return
+    }
+    let req = request(line, h.headers)?
+    req.body = body(client, h, false)?
+    let res = match Hooks.request(mut req, mut ctx) {
+        .Some(reply) => {
+            ev.outcome = "synthetic"
+            reply
+        }
+        .None => {
+            ev.outcome = "upstream_error"
+            let reply = Transport.round_trip(req, mut ctx)?
+            ev.sent = req.body.len()
+            ev.outcome = "forwarded"
+            reply
+        }
+    }
+    Hooks.response(req, mut res, mut ctx)
+    let empty = res.status == 204 || res.status == 304
+    let length: Option<u64> = if empty { .None } else { .Some(res.body.len()) }
+    let wire = "${line[2]} ${res.status} \r\n${fields(res.headers, length)}"
+    std.sys.Net.send(client, std.bytes.of_str(wire))?
+    if !empty && line[0] != "HEAD" && !res.body.is_empty() {
+        std.sys.Net.send(client, res.body.view_of())?
+        ev.received = res.body.len()
+    }
+}
+
+pub fn handle(client: std.os.Fd, session: u64) needs { Hooks, Transport, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    let ctx = Context { session }
+    let ev = Event {}
+    serve(client, mut ctx, mut ev) catch {
+        std.sys.IoError { .. } => {
+            if ev.outcome == "invalid" || ev.outcome == "upstream_error" {
+                let status = if ev.outcome == "invalid" { "400 Bad Request" } else { "502 Bad Gateway" }
+                std.sys.Net.send(client, std.bytes.of_str("HTTP/1.1 $status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")) ?? ()
+            } else { ev.outcome = "io_error" }
+        }
+    }
+    ev.elapsed_ns = std.sys.Clock.now() - start
+    Hooks.complete(ctx, ev)
+}

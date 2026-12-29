@@ -1,0 +1,112 @@
+namespace proxy
+
+priv struct Head {
+    line: str
+    headers: Vec<Header>
+    length: Option<u64>
+    rest: std.bytes.Bytes
+}
+
+priv fn invalid() -> std.sys.IoError {
+    std.sys.IoError { kind: .Invalid, path: "" }
+}
+
+priv fn destination(authority: str, explicit: bool) -> Destination fails { std.sys.IoError } {
+    let parts = authority.split(":")
+    if parts.len() > 2 || (explicit && parts.len() != 2) || parts[0].is_empty() { fail invalid() }
+    let host = std.text.ascii_lower_str(parts[0])
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '.' && b != '-' { fail invalid() }
+    }
+    let port: u16 = if parts.len() == 2 { std.num.parse_u16(parts[1]) ?? 0 } else { 80 }
+    if port == 0 { fail invalid() }
+    Destination { host, port }
+}
+
+priv fn request(line: Vec<str>, headers: Vec<Header>) -> Request fails { std.sys.IoError } {
+    let url = line[1]
+    if !url.starts_with("http://") || url.contains("#") { fail invalid() }
+    let end = url.find_from("/", 7) ?? url.len()
+    let query = url.find_from("?", 7) ?? url.len()
+    let cut = if query < end { query } else { end }
+    let dest = destination(url[7..cut].clone(), false)?
+    let path = if cut == query { "/${url[cut..url.len()]}" } else { "${url[cut..url.len()]}" }
+    Request { method: line[0].clone(), destination: dest, path, headers: headers.clone(), body: std.bytes.Bytes.new() }
+}
+
+priv fn reserved(name: str) -> bool {
+    let names: Vec<str> = ["connection", "keep-alive", "proxy-connection", "proxy-authorization", "proxy-authenticate",
+     "te", "trailer", "transfer-encoding", "upgrade", "content-length", "host"]
+    names.contains(name)
+}
+
+priv fn parse(text: str, move rest: std.bytes.Bytes) -> Head fails { std.sys.IoError } {
+    let lines = text.split("\r\n")
+    let headers: Vec<Header> = []
+    let skip: Vec<str> = []
+    let length: Option<u64> = .None
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == 127 || (b < 32 && b != 13 && b != 10 && b != 9) { fail invalid() }
+    }
+    for line in lines {
+        if line.contains("\r") || line.contains("\n") { fail invalid() }
+    }
+    for i in 1..lines.len() {
+        let raw = lines[i]
+        let colon = raw.find(":") ?? 0
+        if colon == 0 { fail invalid() }
+        for j in 0..colon {
+            let b = raw.byte(j)
+            if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { fail invalid() }
+        }
+        let name = std.text.ascii_lower_str(raw[0..colon].clone())
+        let value = raw[colon + 1..raw.len()].clone().trim()
+        if name == "transfer-encoding" || name == "expect" || name == "upgrade" { fail invalid() }
+        if name == "content-length" {
+            if length is .Some(_) { fail invalid() }
+            let n = std.num.parse_u64(value) ?? std.u64.MAX
+            if n == std.u64.MAX { fail invalid() }
+            length = .Some(n)
+        }
+        if name == "connection" || name == "proxy-connection" {
+            for token in value.split(",") { skip.push(std.text.ascii_lower_str(token.trim())) }
+        }
+        if !reserved(name) { headers.push(Header { name, value }) }
+    }
+    let kept: Vec<Header> = []
+    for h in headers {
+        if !skip.contains(h.name) { kept.push(h.clone()) }
+    }
+    Head { line: lines[0].clone(), headers: kept, length, rest }
+}
+
+priv fn read_head(fd: std.os.Fd) -> Head needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 3
+    while buf.len() < 32768 {
+        if std.sys.Net.recv_upto(fd, mut buf, 4096)? == 0 { fail invalid() }
+        while i < buf.len() {
+            if buf.byte(i) == 10 && buf.byte(i - 1) == 13 && buf.byte(i - 2) == 10 && buf.byte(i - 3) == 13 {
+                let text = std.text.from_utf8_slice(buf.view_of()[0..i - 3]) ?? ""
+                if text.is_empty() { fail invalid() }
+                let rest = std.bytes.Bytes.new()
+                rest.push_bytes(buf.view_of()[i + 1..buf.len()])
+                return parse(text, move rest)?
+            }
+            i += 1
+        }
+    }
+    fail invalid()
+}
+
+priv fn fields(headers: Vec<Header>, length: Option<u64>) -> str {
+    let out = "Connection: close\r\n"
+    for h in headers {
+        if !reserved(std.text.ascii_lower_str(h.name)) { out.push("${h.name}: ${h.value}\r\n") }
+    }
+    if length is .Some(n) { out.push("Content-Length: $n\r\n") }
+    out.push("\r\n")
+    out
+}

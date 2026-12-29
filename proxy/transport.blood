@@ -1,0 +1,61 @@
+namespace proxy
+
+pub fn dial(target: Destination) -> std.os.Fd from {} needs { std.sys.Net, std.sys.Dns } fails { std.sys.IoError } {
+    let timeout = std.os.Timespec { sec: 5, nsec: 0 }
+    let names = std.sys.Dns.resolve(target.host) ?? []
+    let addresses = std.sys.SocketAddr.from_dns(names, target.port) ?? []
+    for addr in addresses {
+        let fd = std.sys.Net.connect(addr, .Some(timeout)) catch { std.sys.IoError { .. } => continue }
+        return move fd
+    }
+    fail invalid()
+}
+
+priv fn body(fd: std.os.Fd, h: Head, unknown: bool) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError } {
+    let data = std.bytes.Bytes.new()
+    data.push_bytes(h.rest.view_of())
+    let limit: u64 = 8388608
+    let size = match h.length { .Some(n) => n, .None => if unknown { limit + 1 } else { 0 } }
+    if data.len() > size { fail invalid() }
+    while data.len() < size {
+        let left = size - data.len()
+        let n = std.sys.Net.recv_upto(fd, mut data, if left < 16384 { left } else { 16384 })?
+        if data.len() > limit { fail invalid() }
+        if n == 0 {
+            if h.length is .Some(_) { fail invalid() }
+            break
+        }
+    }
+    data
+}
+
+pub fn round_trip(req: Request) -> Response needs { std.sys.Net, std.sys.Dns } fails { std.sys.IoError } {
+    let upstream = dial(req.destination)?
+    defer std.sys.Net.close_quiet(move upstream)
+    let d = req.destination
+    let host = if d.port == 80 { d.host.clone() } else { "${d.host}:${d.port}" }
+    let head = "${req.method} ${req.path} HTTP/1.1\r\nHost: $host\r\n${fields(req.headers, .Some(req.body.len()))}"
+    std.sys.Net.send(upstream, std.bytes.of_str(head))?
+    if !req.body.is_empty() { std.sys.Net.send(upstream, req.body.view_of())? }
+    let h = read_head(upstream)?
+    let line = h.line.split(" ")
+    if line.len() < 2 || !line[0].starts_with("HTTP/1.") { fail invalid() }
+    let status = std.num.parse_u16(line[1]) ?? 0
+    if status < 200 || status > 599 { fail invalid() }
+    let data = if req.method == "HEAD" || status == 204 || status == 304 {
+        std.bytes.Bytes.new()
+    } else { body(upstream, h, true)? }
+    Response { status, headers: h.headers, body: data }
+}
+
+pub layer Direct: Transport needs { std.sys.Net, std.sys.Dns } {
+    fn dial(target: Destination) -> std.os.Fd fails { std.sys.IoError } {
+        proxy.dial(target)?
+    }
+    fn round_trip(req: Request, mut _ctx: Context) -> Response fails { std.sys.IoError } {
+        proxy.round_trip(req)?
+    }
+    fn hijack(_client: std.os.Fd, _early: std.bytes.Bytes, _ctx: Context) fails { std.sys.IoError } {
+        fail invalid()
+    }
+}
