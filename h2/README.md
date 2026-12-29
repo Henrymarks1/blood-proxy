@@ -6,7 +6,13 @@ This optional Linux adapter accepts **explicit connections to the proxy itself**
 
 Each stream connects to an **application-selected loopback Blood HTTP proxy**. It never dials the client-selected origin directly. Plain `:scheme http` requests run through the normal request and response hooks. Standard CONNECT is authorized by the backend before dialing. Its bidirectional DATA stream remains opaque. `RST_STREAM` closes that stream's backend connection without closing the other streams.
 
-Use a dedicated restricted backend, not a source-IP-authenticated listener: the backend sees the adapter as a loopback peer. Do not trust `X-Forwarded-For`. The adapter uses one HTTP/1.0 transaction per stream, buffers ordinary uploads (8 MiB combined queue cap), and does not support trailers, h2c or extended CONNECT. There is a 60-second idle timeout. This is not a hardened public gateway.
+### Peer identity and filtering
+
+**Never use a backend loopback match as proof that the original client is local.** `ctx.source_ip` and `src_ip_is` see the adapter’s loopback socket, not the HTTP/2 peer. Apply network access checks on the accepted client socket **before** `proxy_h2.serve`, and keep a dedicated restricted backend with the same destination policy for all adapter clients. Neither `Forwarded` nor `X-Forwarded-For` is an authenticated identity. The adapter does not inject an original-IP header. The demo's `/health` callback is for direct origin-form requests, not a client authentication example.
+
+### Framing
+
+Plain requests use one HTTP/1.1 backend transaction per stream. The adapter buffers ordinary uploads (8 MiB combined queue cap), converts trailing request HEADERS to chunked request trailers, and translates chunked responses to DATA and trailing HEADERS, including late fields. The backend must use the Blood proxy’s framing; this is not a general-purpose HTTP/1 parser. CONNECT uses a separate opaque path. Only standard CONNECT and TLS with ALPN `h2` are accepted, not extended CONNECT or h2c. There is a 60-second idle timeout. This is not a hardened public gateway.
 
 ## Try it
 

@@ -30,10 +30,12 @@ struct stream {
     struct stream *next;
     int32_t id;
     struct bufferevent *backend;
-    struct evbuffer *headers, *body;
+    struct evbuffer *headers, *body, *trailers;
     char *method, *authority, *path;
     size_t header_bytes, credit, queued;
     int http, tunnel, ended, responded, eof;
+    uint64_t remaining;
+    enum { RAW, SIZE, PAYLOAD, TERMINATOR, TRAILERS } framing;
 };
 
 static void pump(struct connection *c) {
@@ -59,6 +61,7 @@ static void release_stream(struct stream *s) {
     c->buffered -= s->queued;
     if (s->backend) bufferevent_free(s->backend);
     if (s->headers) evbuffer_free(s->headers);
+    if (s->trailers) evbuffer_free(s->trailers);
     if (s->body) {
         c->buffered -= evbuffer_get_length(s->body);
         evbuffer_free(s->body);
@@ -78,6 +81,13 @@ static int stream_closed(nghttp2_session *session, int32_t id, uint32_t error, v
 
 static int begin(nghttp2_session *session, const nghttp2_frame *frame, void *arg) {
     struct connection *c = arg;
+    if (frame->headers.cat == NGHTTP2_HCAT_HEADERS) {
+        struct stream *s = nghttp2_session_get_stream_user_data(session, frame->hd.stream_id);
+        if (!s || s->tunnel || s->trailers || !(frame->hd.flags & NGHTTP2_FLAG_END_STREAM))
+            return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+        s->trailers = evbuffer_new();
+        return s->trailers ? 0 : NGHTTP2_ERR_CALLBACK_FAILURE;
+    }
     if (frame->headers.cat != NGHTTP2_HCAT_REQUEST || c->count >= MAX_STREAMS)
         return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
     struct stream *s = calloc(1, sizeof(*s));
@@ -94,6 +104,15 @@ static int begin(nghttp2_session *session, const nghttp2_frame *frame, void *arg
     return 0;
 }
 
+static int forbidden_trailer(const char *key) {
+    static const char *names[] = {"host", "content-length", "transfer-encoding", "connection",
+        "keep-alive", "te", "trailer", "upgrade", "proxy-connection", "proxy-authorization",
+        "proxy-authenticate", "authorization", "expect"};
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+        if (!strcasecmp(key, names[i])) return 1;
+    return *key == ':';
+}
+
 static int header(nghttp2_session *session, const nghttp2_frame *frame,
                   const uint8_t *key, size_t kn, const uint8_t *value,
                   size_t vn, uint8_t flags, void *arg) {
@@ -105,6 +124,10 @@ static int header(nghttp2_session *session, const nghttp2_frame *frame,
     const char *name = (const char *)key, *v = (const char *)value;
     if (memchr(v, 0, vn) || memchr(v, '\r', vn) || memchr(v, '\n', vn))
         return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+    if (s->trailers) {
+        if (forbidden_trailer(name)) return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+        return evbuffer_add_printf(s->trailers, "%s: %s\r\n", name, v) < 0 ? NGHTTP2_ERR_CALLBACK_FAILURE : 0;
+    }
     char **field = NULL;
     if (!strcmp(name, ":method")) field = &s->method;
     else if (!strcmp(name, ":authority")) field = &s->authority;
@@ -133,11 +156,80 @@ static int reject(struct stream *s, char *status) {
     return nghttp2_submit_response(s->conn->session, s->id, &nv, 1, NULL);
 }
 
+static ssize_t chunk_body(struct stream *s, struct evbuffer *input, uint8_t *out, size_t n, uint32_t *flags) {
+    const int invalid = NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
+    for (;;) {
+        size_t available = evbuffer_get_length(input);
+        if (s->framing == PAYLOAD) {
+            if (!available) break;
+            size_t take = s->remaining < n ? (size_t)s->remaining : n;
+            int copied = evbuffer_remove(input, out, take);
+            if (copied <= 0) return invalid;
+            s->remaining -= (size_t)copied;
+            if (!s->remaining) s->framing = TERMINATOR;
+            return copied;
+        }
+        if (s->framing == TERMINATOR) {
+            if (available < 2) break;
+            unsigned char end[2];
+            if (evbuffer_remove(input, end, 2) != 2 || memcmp(end, "\r\n", 2)) return invalid;
+            s->framing = SIZE;
+            continue;
+        }
+        if (s->framing == SIZE) {
+            struct evbuffer_ptr pos = evbuffer_search(input, "\r\n", 2, NULL);
+            if (pos.pos < 0 && available <= 17) break;
+            if (pos.pos <= 0 || pos.pos > 16) return invalid;
+            char size[17];
+            if (evbuffer_remove(input, size, (size_t)pos.pos) != pos.pos) return invalid;
+            size[pos.pos] = 0;
+            for (int i = 0; i < pos.pos; i++)
+                if (!isxdigit((unsigned char)size[i])) return invalid;
+            evbuffer_drain(input, 2);
+            s->remaining = strtoull(size, NULL, 16);
+            s->framing = s->remaining ? PAYLOAD : TRAILERS;
+            continue;
+        }
+        if (available < 2) break;
+        unsigned char prefix[2];
+        if (evbuffer_copyout(input, prefix, 2) != 2) return invalid;
+        if (!memcmp(prefix, "\r\n", 2)) {
+            evbuffer_drain(input, 2);
+            *flags |= NGHTTP2_DATA_FLAG_EOF;
+            return 0;
+        }
+        struct evbuffer_ptr end = evbuffer_search(input, "\r\n\r\n", 4, NULL);
+        if (end.pos < 0 && available < HEAD_LIMIT) break;
+        if (end.pos < 0 || end.pos > HEAD_LIMIT) return invalid;
+        char text[HEAD_LIMIT + 1];
+        if (evbuffer_remove(input, text, (size_t)end.pos) != end.pos) return invalid;
+        text[end.pos] = 0;
+        evbuffer_drain(input, 4);
+        nghttp2_nv nv[128];
+        size_t used = 0;
+        char *state = NULL;
+        for (char *line = strtok_r(text, "\r\n", &state); line; line = strtok_r(NULL, "\r\n", &state)) {
+            char *sep = strchr(line, ':');
+            if (!sep || sep == line || used == 128) return invalid;
+            *sep++ = 0;
+            while (*sep == ' ' || *sep == '\t') sep++;
+            for (char *p = line; *p; p++) *p = (char)tolower((unsigned char)*p);
+            if (forbidden_trailer(line)) return invalid;
+            nv[used++] = field(line, sep);
+        }
+        if (nghttp2_submit_trailer(s->conn->session, s->id, nv, used)) return invalid;
+        *flags |= NGHTTP2_DATA_FLAG_EOF | NGHTTP2_DATA_FLAG_NO_END_STREAM;
+        return 0;
+    }
+    return s->eof ? invalid : NGHTTP2_ERR_DEFERRED;
+}
+
 static ssize_t read_body(nghttp2_session *session, int32_t id, uint8_t *out,
                          size_t n, uint32_t *flags, nghttp2_data_source *source, void *arg) {
     (void)session; (void)id; (void)arg;
     struct stream *s = source->ptr;
     struct evbuffer *input = bufferevent_get_input(s->backend);
+    if (s->framing != RAW) return chunk_body(s, input, out, n, flags);
     int len = evbuffer_remove(input, out, n);
     if (len < 0) return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
     if (s->eof && !evbuffer_get_length(input)) *flags |= NGHTTP2_DATA_FLAG_EOF;
@@ -164,7 +256,12 @@ static int response(struct stream *s, char *text) {
         for (char *p = line; *p; p++) *p = (char)tolower((unsigned char)*p);
         if (!strcmp(line, "connection") || !strcmp(line, "keep-alive") ||
             !strcmp(line, "proxy-connection") || !strcmp(line, "upgrade")) continue;
-        if (!strcmp(line, "transfer-encoding")) return -1;
+        if (!strcmp(line, "transfer-encoding")) {
+            if (strcasecmp(sep, "chunked") || s->tunnel) return -1;
+            s->framing = SIZE;
+            continue;
+        }
+        if (!strcmp(line, "trailer")) continue;
         nv[used++] = field(line, sep);
     }
     nghttp2_data_provider provider = {.source.ptr = s, .read_callback = read_body};
@@ -233,15 +330,27 @@ static int dispatch(struct stream *s) {
         if (evbuffer_add_printf(out, "CONNECT %s HTTP/1.0\r\n", s->authority) < 0)
             return NGHTTP2_ERR_CALLBACK_FAILURE;
     } else {
-        if (evbuffer_add_printf(out, "%s http://%s%s HTTP/1.0\r\nContent-Length: %zu\r\n",
-                                s->method, s->authority, s->path, evbuffer_get_length(s->body)) < 0)
+        if (evbuffer_add_printf(out, "%s http://%s%s HTTP/1.1\r\n",
+                                s->method, s->authority, s->path) < 0)
+            return NGHTTP2_ERR_CALLBACK_FAILURE;
+        if (s->trailers) {
+            if (evbuffer_add_printf(out, "Transfer-Encoding: chunked\r\n") < 0)
+                return NGHTTP2_ERR_CALLBACK_FAILURE;
+        } else if (evbuffer_add_printf(out, "Content-Length: %zu\r\n", evbuffer_get_length(s->body)) < 0)
             return NGHTTP2_ERR_CALLBACK_FAILURE;
     }
     if (evbuffer_add_printf(out, "Host: %s\r\nConnection: close\r\n", s->authority) < 0 ||
         evbuffer_add_buffer(out, s->headers) || evbuffer_add(out, "\r\n", 2)) return NGHTTP2_ERR_CALLBACK_FAILURE;
     size_t queued = evbuffer_get_length(s->body);
+    if (s->trailers && queued && evbuffer_add_printf(out, "%zx\r\n", queued) < 0)
+        return NGHTTP2_ERR_CALLBACK_FAILURE;
     if (evbuffer_add_buffer(out, s->body)) return NGHTTP2_ERR_CALLBACK_FAILURE;
     s->queued = queued;
+    if (s->trailers) {
+        if ((queued && evbuffer_add(out, "\r\n", 2)) || evbuffer_add(out, "0\r\n", 3) ||
+            evbuffer_add_buffer(out, s->trailers) || evbuffer_add(out, "\r\n", 2))
+            return NGHTTP2_ERR_CALLBACK_FAILURE;
+    }
     bufferevent_enable(bev, EV_READ | EV_WRITE);
     return 0;
 }
@@ -252,7 +361,7 @@ static int received(nghttp2_session *session, const nghttp2_frame *frame, void *
     struct stream *s = nghttp2_session_get_stream_user_data(session, frame->hd.stream_id);
     if (!s) return 0;
     s->ended = (frame->hd.flags & NGHTTP2_FLAG_END_STREAM) != 0;
-    if (frame->hd.type == NGHTTP2_HEADERS) {
+    if (frame->hd.type == NGHTTP2_HEADERS && frame->headers.cat == NGHTTP2_HCAT_REQUEST) {
         if (!s->method || !s->authority || strpbrk(s->authority, "/?#@")) return reject(s, "400");
         s->tunnel = !strcmp(s->method, "CONNECT");
         if (!s->tunnel && (!s->http || !s->path || *s->path != '/')) return reject(s, "400");

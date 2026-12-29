@@ -27,21 +27,24 @@ class Session:
         self.conn.initiate_connection()
         self.flush()
         self.headers = {}
+        self.trailers = {}
         self.bodies = {}
         self.ended = set()
 
     def flush(self):
         self.sock.sendall(self.conn.data_to_send())
 
-    def request(self, target, method="CONNECT", path="/", body=b""):
+    def request(self, target, method="CONNECT", path="/", body=b"", trailers=None):
         stream = self.conn.get_next_available_stream_id()
         self.bodies[stream] = bytearray()
         headers = [(":method", method), (":authority", target)]
         if method != "CONNECT":
             headers.extend([(":scheme", "http"), (":path", path)])
-        self.conn.send_headers(stream, headers, end_stream=method != "CONNECT" and not body)
+        self.conn.send_headers(stream, headers, end_stream=method != "CONNECT" and not body and not trailers)
         if body:
-            self.conn.send_data(stream, body, end_stream=method != "CONNECT")
+            self.conn.send_data(stream, body, end_stream=method != "CONNECT" and not trailers)
+        if trailers:
+            self.conn.send_headers(stream, trailers, end_stream=True)
         self.flush()
         return stream
 
@@ -53,6 +56,8 @@ class Session:
             for event in self.conn.receive_data(data):
                 if isinstance(event, h2.events.ResponseReceived):
                     self.headers[event.stream_id] = dict(event.headers)
+                elif isinstance(event, h2.events.TrailersReceived):
+                    self.trailers[event.stream_id] = event.headers
                 elif isinstance(event, h2.events.DataReceived):
                     self.bodies[event.stream_id].extend(event.data)
                     self.conn.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
@@ -139,6 +144,37 @@ class Inbound(unittest.TestCase):
             self.h2.until(lambda: stream in self.h2.ended)
             self.assertEqual(self.h2.headers[stream]["x-response-hook"], "yes")
             self.assertEqual(self.h2.bodies[stream], b"reply")
+
+    def test_bidirectional_trailers(self):
+        stream = self.h2.request(self.target, "POST", "/route", b"body", [("x-proof", "done")])
+        with closing(self.origin.accept()[0]) as origin:
+            origin.settimeout(3)
+            data = b""
+            while not data.endswith(b"x-proof: done\r\n\r\n"):
+                part = origin.recv(8192)
+                self.assertTrue(part)
+                data += part
+            self.assertIn(b"4\r\nbody\r\n0\r\nx-proof: done", data)
+            origin.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: Grpc-Status\r\n\r\n"
+                           b"b\r\nhello world\r\n0\r\nGrpc-Status: 0\r\nX-Late-Trailer: abc\r\n\r\n")
+            self.h2.until(lambda: stream in self.h2.ended)
+            self.assertEqual(self.h2.bodies[stream], b"hello world")
+            self.assertEqual(self.h2.trailers[stream], [("grpc-status", "0"), ("x-late-trailer", "abc")])
+            self.assertNotIn("transfer-encoding", self.h2.headers[stream])
+
+    def test_stream_flush_and_late_trailer(self):
+        stream = self.h2.request(self.target, "GET", "/stream")
+        with closing(self.origin.accept()[0]) as origin:
+            origin.settimeout(3)
+            self.assertIn(b"GET /stream ", origin.recv(16384))
+            origin.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+            self.assertEqual(self.h2.status(stream), "200")
+            origin.sendall(b"3\r\none\r\n")
+            self.h2.until(lambda: len(self.h2.bodies[stream]) == 3)
+            origin.sendall(b"3\r\ntwo\r\n0\r\nX-Late: yes\r\n\r\n")
+            self.h2.until(lambda: stream in self.h2.ended)
+            self.assertEqual(self.h2.bodies[stream], b"onetwo")
+            self.assertEqual(self.h2.trailers[stream], [("x-late", "yes")])
 
     def test_concurrent_connect_and_http(self):
         stream = self.h2.request(self.target, body=b"\x00\xff")
