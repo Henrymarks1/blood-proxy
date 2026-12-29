@@ -5,26 +5,75 @@ pub fn authority(d: Destination) -> str {
     if d.port == 80 { host } else { "$host:${d.port}" }
 }
 
+priv fn match_path(req: Request) -> str {
+    let raw = req.path.split("?")[0].clone()
+    let path = ""
+    std.url.decode_component(raw, mut path) catch { std.Malformed {} => return raw }
+    path
+}
+
+pub struct Pattern { priv matcher: regex.Matcher }
+
+pub fn pattern(expr: str) -> Pattern fails { std.Malformed } {
+    let matcher = regex.Matcher.compile(expr, regex.CompileOptions {}) catch { regex.Refused { from, .. } => fail std.Malformed { at: from } }
+    Pattern { matcher }
+}
+
+pub fn url_matches(req: Request, re: Pattern) -> bool {
+    let path = match_path(req)
+    regex.is_match(re.matcher, path) || regex.is_match(re.matcher, "${authority(req.destination)}$path")
+}
+
+pub fn req_host_matches(req: Request, patterns: Vec<Pattern>) -> bool {
+    let host = authority(req.destination)
+    for p in patterns {
+        if regex.is_match(p.matcher, host) { return true }
+    }
+    false
+}
+
+pub fn req_host_is(req: Request, hosts: Vec<str>) -> bool {
+    hosts.contains(authority(req.destination))
+}
+
+pub fn src_ip_is(ctx: Context, addresses: Vec<str>) -> bool {
+    !ctx.source_ip.is_empty() && addresses.contains(ctx.source_ip)
+}
+
 pub fn url_is(req: Request, urls: Vec<str>) -> bool {
-    let path = req.path.split("?")[0].clone()
+    let path = match_path(req)
     urls.contains(path) || urls.contains("${authority(req.destination)}$path")
 }
 
 pub fn url_has_prefix(req: Request, prefix: str) -> bool {
-    let path = req.path.split("?")[0].clone()
+    let path = match_path(req)
     let full = "${authority(req.destination)}$path"
     path.starts_with(prefix) || full.starts_with(prefix) || "http://$full".starts_with(prefix)
 }
 
 pub fn dst_host_is(d: Destination, value: str) -> bool {
     let host = std.text.ascii_lower_str(value)
-    host == d.host || host == "${d.host}:${d.port}"
+    let bare = if d.host.contains(":") { "[${d.host}]" } else { d.host.clone() }
+    host == d.host || host == bare || host == "$bare:${d.port}"
 }
 
 pub fn is_local_host(d: Destination) -> bool {
     if d.host == "localhost" { return true }
-    let _addr = std.sys.SocketAddr.parse_ip(d.host, d.port) catch { std.Malformed {} => return false }
-    d.host.starts_with("127.") || d.host == "::1"
+    let addr = std.sys.IpAddr.parse(d.host) catch { std.Malformed {} => return false }
+    match addr {
+        .V4(ip) => ip.octets()[0] == 127
+        .V6(ip) => {
+            let b = ip.octets()
+            for i in 0..10 {
+                if b[i] != 0 { return false }
+            }
+            if b[10] == 255 && b[11] == 255 { return b[12] == 127 }
+            for i in 10..15 {
+                if b[i] != 0 { return false }
+            }
+            b[15] == 1
+        }
+    }
 }
 
 pub fn header(headers: Vec<Header>, name: str) -> str {

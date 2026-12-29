@@ -54,19 +54,25 @@ priv fn parent() -> Option<proxy.Destination> needs { std.sys.Env } {
     .Some(proxy.Destination { host: "127.0.0.1", port: std.num.parse_u16(args[0]) ?? 0 })
 }
 
-priv fn worker(listener: std.os.Fd, next: Option<proxy.Destination>, ids: std.sync.Atomic<u64>) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn local_page(_method: str, path: str, ctx: proxy.Context) -> proxy.Response {
+    if path == "/health" && proxy.src_ip_is(ctx, ["127.0.0.1"]) { return proxy.text_response(200, "healthy") }
+    proxy.text_response(404, "not found")
+}
+
+priv fn worker(listener: std.os.Fd, next: Option<proxy.Destination>, ids: std.sync.Atomic<u64>) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Poll, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
     let route = next.clone()
     provide { Demo, Routes(move route) } {
         loop {
             let client = std.sys.Net.accept(listener)?
-            proxy.serve_connection(client, ids)
+            let peer = std.sys.Ipv4Addr.from_bits(std.os.peer_addr(client) ?? 0).text()
+            proxy.serve_with(client, ids, proxy.Options { source_ip: peer, max_requests: 100, non_proxy: .Some(local_page) })
             std.sys.Net.close_quiet(move client)
         }
     }
 }
 
 pub fn main() fails { std.sys.IoError } {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(8899), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let next = parent()

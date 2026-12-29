@@ -39,7 +39,7 @@ priv fn tunnel(client: std.os.Fd, upstream: std.os.Fd, early: std.bytes.Bytes, m
     }
 }
 
-priv fn serve(client: std.os.Fd, mut ctx: Context, mut ev: Event, mut pending: std.bytes.Bytes, mut again: bool) needs { Hooks, Transport, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+priv fn serve(client: std.os.Fd, mut ctx: Context, mut ev: Event, mut pending: std.bytes.Bytes, mut again: bool, options: Options) needs { Hooks, Transport, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     let h = read_head_from(client, pending)?
     pending.clear()
     ctx.proxy_authorization = h.authorization.clone()
@@ -77,7 +77,24 @@ priv fn serve(client: std.os.Fd, mut ctx: Context, mut ev: Event, mut pending: s
         ev.outcome = "tunnel"
         return
     }
+    if line[1].starts_with("/") || line[1] == "*" {
+        again = false
+        ctx.proxy_authorization = ""
+        let reply = match options.non_proxy {
+            .Some(handler) => handler(line[0], line[1], ctx).clone()
+            .None => text_response(500, "This is a proxy server. Does not respond to non-proxy requests.\n")
+        }
+        ev.outcome = "non_proxy"
+        let meta = fields(reply.headers, .Some(reply.body.len()), "Connection: close\r\n", [])
+        std.sys.Net.send(client, std.bytes.of_str("${line[2]} ${reply.status} \r\n$meta"))?
+        if line[0] != "HEAD" {
+            write_payload(client, reply.body, [])?
+            ev.received = reply.body.len()
+        }
+        return
+    }
     let req = request(line, h.headers)?
+    req.keep_accept_encoding = options.keep_accept_encoding
     req.upgrade = h.upgrade.clone()
     again = again && !h.close && (line[2] == "HTTP/1.1" || h.keep_alive)
     if h.expect_continue { std.sys.Net.send(client, std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n"))? }
@@ -127,23 +144,30 @@ priv fn serve(client: std.os.Fd, mut ctx: Context, mut ev: Event, mut pending: s
 
 pub fn handle(client: std.os.Fd, session: u64) needs { Hooks, Transport, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let pending = std.bytes.Bytes.new()
-    let _again = transaction(client, session, mut pending, false)
+    let _again = transaction(client, session, mut pending, false, Options {})
 }
 
 pub fn serve_connection(client: std.os.Fd, ids: std.sync.Atomic<u64>) needs { Hooks, Transport, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    serve_with(client, ids, Options {})
+}
+
+pub fn serve_with(client: std.os.Fd, ids: std.sync.Atomic<u64>, options: Options) needs { Hooks, Transport, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let pending = std.bytes.Bytes.new()
+    let requests: u64 = 0
     loop {
         if pending.is_empty() && (std.sys.Net.recv_upto(client, mut pending, 4096) ?? 0) == 0 { return }
-        if !transaction(client, ids.fetch_add(1, .Relaxed), mut pending, true) { return }
+        requests += 1
+        let persist = options.max_requests == 0 || requests < options.max_requests
+        if !transaction(client, ids.fetch_add(1, .Relaxed), mut pending, persist, options) { return }
     }
 }
 
-priv fn transaction(client: std.os.Fd, session: u64, mut pending: std.bytes.Bytes, persistent: bool) -> bool needs { Hooks, Transport, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn transaction(client: std.os.Fd, session: u64, mut pending: std.bytes.Bytes, persistent: bool, options: Options) -> bool needs { Hooks, Transport, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let start = std.sys.Clock.now()
-    let ctx = Context { session }
+    let ctx = Context { session, source_ip: options.source_ip.clone() }
     let ev = Event {}
     let again = persistent
-    serve(client, mut ctx, mut ev, mut pending, mut again) catch {
+    serve(client, mut ctx, mut ev, mut pending, mut again, options) catch {
         std.sys.IoError { .. } => {
             again = false
             if ev.outcome == "invalid" || ev.outcome == "upstream_error" {

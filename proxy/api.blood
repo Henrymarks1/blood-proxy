@@ -28,6 +28,13 @@ pub struct Context {
     pub connect_target: Option<Destination> = .None
     pub proxy_authorization: str = ""
     pub transport_error: Option<std.sys.IoKind> = .None
+    pub source_ip: str = ""
+}
+pub struct Options {
+    pub source_ip: str = ""
+    pub keep_accept_encoding: bool = false
+    pub max_requests: u64 = 0
+    pub non_proxy: Option<fn(str, str, Context) -> Response> = .None
 }
 pub struct Event {
     pub outcome: str = "invalid"

@@ -7,6 +7,7 @@ Experimental Blood forward proxy library, inspired by [elazarl/goproxy](https://
 Use Blood 0.0.26 and Clang 18 (tested on Linux x86-64). The integration suite also requires Python 3.10+ and OpenSSL 3 for an ephemeral loopback TLS origin. From this workspace:
 
 ```sh
+blood pkg fetch
 blood check
 blood test
 blood lint
@@ -28,6 +29,8 @@ See [example/main.blood](example/main.blood) for a separate consumer. Add `proxy
 * `complete` sees outcome, elapsed nanoseconds and payload bytes, excluding headers. HTTP counts the request body on round-trip success and the response body delivered to the client; CONNECT counts successfully relayed bytes in each direction.
 
 Use `on_request`, `on_response` and `on_connect` inside the respective hooks for ordered rule lists. See [executable examples](proxy/filters_tests.blood) and the [parity tracker](PARITY.md). Conditions within one rule are ANDed. Use ordinary Blood expressions for negation and OR. Stored handlers are non-capturing functions; use a layer for state or capabilities.
+
+`proxy.pattern` compiles a search expression with Blood's pinned first-party `regex` package for `url_matches` and `req_host_matches`. URL predicates use the decoded path without the query; forwarding preserves the original path. `serve_with` accepts `Options` for a request limit, Accept-Encoding behavior, a non-proxy callback and a source address. Set `source_ip` from the accepted socket, never from a client-supplied header. The example uses `std.os.peer_addr` on its IPv4 listener and serves `/health` locally. Only the example needs libc access; the library itself does not require FFI.
 
 ### Streaming and upgrades
 

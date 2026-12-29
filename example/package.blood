@@ -1,5 +1,6 @@
 Package {
     name: "example"
     entry: "example.main"
+    ffi: Ffi {}
     deps: [Dep { name: "proxy", caps: [.Net, .Clock, .Scheduler] }]
 }

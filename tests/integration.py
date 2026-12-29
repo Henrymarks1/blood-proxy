@@ -98,6 +98,12 @@ class Chained(Harness):
 
 
 class Proxy(Harness):
+    def test_local_health(self):
+        self.send("GET /health HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 192.0.2.1")
+        response = read_until(self.client, b"healthy")
+        self.assertIn(b"HTTP/1.1 200 ", response)
+        self.assertTrue(response.endswith(b"healthy"))
+
     def test_stream_headers_before_body(self):
         self.send(f"GET http://127.0.0.1:{self.port}/stream HTTP/1.1")
         with closing(self.origin.accept()[0]) as remote:
