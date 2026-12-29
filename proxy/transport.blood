@@ -67,7 +67,7 @@ pub fn connect_via(target: Destination, parent: Destination) -> std.os.Fd from {
     fail invalid()
 }
 
-priv fn exchange(req: Request, upstream: std.os.Fd, path: str) -> Response needs { std.sys.Net } fails { std.sys.IoError } {
+priv fn send_request(req: Request, upstream: std.os.Fd, path: str, conn: str) needs { std.sys.Net } fails { std.sys.IoError } {
     let host = authority(req.destination)
     let headers: Vec<Header> = []
     for h in req.headers {
@@ -75,15 +75,17 @@ priv fn exchange(req: Request, upstream: std.os.Fd, path: str) -> Response needs
             headers.push(h.clone())
         }
     }
-    let meta = fields(headers, .Some(req.body.len()), "Connection: close\r\n", req.trailers)
+    let meta = fields(headers, .Some(req.body.len()), conn, req.trailers)
     let head = "${req.method} $path HTTP/1.1\r\nHost: $host\r\n$meta"
     std.sys.Net.send(upstream, std.bytes.of_str(head))?
     write_payload(upstream, req.body, req.trailers)?
-    let h = read_head(upstream)?
-    let line = h.line.split(" ")
-    if line.len() < 2 || !line[0].starts_with("HTTP/1.") { fail invalid() }
-    let status = std.num.parse_u16(line[1]) ?? 0
-    if status < 200 || status > 599 { fail invalid() }
+}
+
+priv fn exchange(req: Request, upstream: std.os.Fd, path: str) -> Response needs { std.sys.Net } fails { std.sys.IoError } {
+    send_request(req, upstream, path, "Connection: close\r\n")?
+    let h = final_head(upstream)?
+    let status = status_code(h)?
+    if status == 101 { fail invalid() }
     let pending = std.bytes.Bytes.new()
     let trailers: Vec<Header> = []
     let data = if req.method == "HEAD" || status == 204 || status == 304 {

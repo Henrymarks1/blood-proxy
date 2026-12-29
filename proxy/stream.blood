@@ -1,0 +1,95 @@
+namespace proxy
+
+priv fn copy_exact(src: std.os.Fd, dst: std.os.Fd, mut buf: std.bytes.Bytes, size: u64, mut count: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    let left = size
+    while left > 0 {
+        if buf.is_empty() { ensure_bytes(src, mut buf, 1)? }
+        let take = if left < buf.len() { left } else { buf.len() }
+        std.sys.Net.send(dst, buf.view_of()[0..take])?
+        buf.consume(take)
+        count += take
+        left -= take
+    }
+}
+
+priv fn stream_chunks(src: std.os.Fd, dst: std.os.Fd, initial: std.bytes.Bytes, mut count: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf = initial.clone()
+    loop {
+        let offset: u64 = 0
+        let n = chunk_size(src, mut buf, mut offset)?
+        buf.consume(offset)
+        if n == 0 {
+            let extra = std.bytes.Bytes.new()
+            let trailers = read_trailers(src, mut buf, 0, mut extra)?
+            let tail = "0\r\n"
+            for h in trailers { tail.push("${h.name}: ${h.value}\r\n") }
+            tail.push("\r\n")
+            std.sys.Net.send(dst, std.bytes.of_str(tail))?
+            return
+        }
+        std.sys.Net.send(dst, std.bytes.of_str("${std.text.fmt_hex_u64(n, 1)}\r\n"))?
+        copy_exact(src, dst, mut buf, n, mut count)?
+        ensure_bytes(src, mut buf, 2)?
+        if buf.byte(0) != 13 || buf.byte(1) != 10 { fail invalid() }
+        buf.consume(2)
+        std.sys.Net.send(dst, std.bytes.of_str("\r\n"))?
+    }
+}
+
+priv fn stream(client: std.os.Fd, req: Request, mut ctx: Context, mut ev: Event, early: std.bytes.Bytes, mut again: bool) needs { Transport, Hooks, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let upstream = Transport.dial(req.destination)?
+    defer std.sys.Net.close_quiet(move upstream)
+    let conn = if req.upgrade.is_empty() { "Connection: close\r\n" } else { "Connection: Upgrade\r\nUpgrade: ${req.upgrade}\r\n" }
+    send_request(req, upstream, req.path, conn)?
+    ev.sent = req.body.len()
+    let h = final_head(upstream)?
+    let status = status_code(h)?
+    let res = Response { status, headers: h.headers.clone(), body: std.bytes.Bytes.new(), streaming: true, head_length: h.length }
+    Hooks.response(req, mut res, mut ctx)
+    if status == 101 {
+        if req.upgrade.is_empty() || std.text.ascii_lower_str(req.upgrade) != std.text.ascii_lower_str(h.upgrade) || res.status != 101 { fail invalid() }
+        again = false
+        let meta = fields(res.headers, .None, conn, [])
+        ev.outcome = "relay_error"
+        std.sys.Net.send(client, std.bytes.of_str("HTTP/1.1 101 Switching Protocols\r\n$meta"))?
+        if !h.rest.is_empty() {
+            std.sys.Net.send(client, h.rest.view_of())?
+            ev.received = h.rest.len()
+        }
+        tunnel(client, upstream, early, mut ev)?
+        ev.outcome = "upgrade"
+        return
+    }
+    if res.status < 200 || !res.body.is_empty() { fail invalid() }
+    let empty = req.method == "HEAD" || status == 204 || status == 304 || res.status == 204 || res.status == 304
+    if !req.upgrade.is_empty() || (!empty && !h.chunked && h.length is .None) { again = false }
+    let framing = if again { "Connection: keep-alive\r\n" } else { "Connection: close\r\n" }
+    if h.chunked && !empty {
+        framing.push("Transfer-Encoding: chunked\r\n")
+        if !h.announced.is_empty() { framing.push("Trailer: ${std.text.join(h.announced, ", ")}\r\n") }
+    }
+    let length = h.length
+    if empty && req.method != "HEAD" { length = .None }
+    let meta = fields(res.headers, length, framing, [])
+    ev.outcome = "stream_error"
+    std.sys.Net.send(client, std.bytes.of_str("HTTP/1.1 ${res.status} \r\n$meta"))?
+    if !empty {
+        if h.chunked {
+            stream_chunks(upstream, client, h.rest, mut ev.received)?
+        } else if h.length is .Some(n) {
+            let buf = h.rest.clone()
+            copy_exact(upstream, client, mut buf, n, mut ev.received)?
+        } else {
+            let buf = h.rest.clone()
+            loop {
+                if !buf.is_empty() {
+                    std.sys.Net.send(client, buf.view_of())?
+                    ev.received += buf.len()
+                    buf.clear()
+                }
+                if std.sys.Net.recv_upto(upstream, mut buf, 16384)? == 0 { break }
+            }
+        }
+    }
+    ev.outcome = "streamed"
+}

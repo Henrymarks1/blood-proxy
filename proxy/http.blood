@@ -9,6 +9,8 @@ priv struct Head {
     authorization: str
     close: bool
     keep_alive: bool
+    upgrade: str
+    announced: Vec<str>
     rest: std.bytes.Bytes
 }
 
@@ -67,6 +69,9 @@ priv fn parse(text: str, move rest: std.bytes.Bytes) -> Head fails { std.sys.IoE
     let chunked = false
     let expect_continue = false
     let authorization = ""
+    let upgrade = ""
+    let connection_upgrade = false
+    let announced: Vec<str> = []
     for i in 0..text.len() {
         let b = text.byte(i)
         if b == 127 || (b < 32 && b != 13 && b != 10 && b != 9) { fail invalid() }
@@ -88,7 +93,21 @@ priv fn parse(text: str, move rest: std.bytes.Bytes) -> Head fails { std.sys.IoE
             if !authorization.is_empty() { fail invalid() }
             authorization = value.clone()
         }
-        if name == "upgrade" { fail invalid() }
+        if name == "upgrade" {
+            if !upgrade.is_empty() || value.is_empty() { fail invalid() }
+            upgrade = value.clone()
+        }
+        if name == "trailer" {
+            for token in value.split(",") {
+                let key = std.text.ascii_lower_str(token.trim())
+                if reserved(key) || key.is_empty() { fail invalid() }
+                for j in 0..key.len() {
+                    let b = key.byte(j)
+                    if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { fail invalid() }
+                }
+                announced.push(key)
+            }
+        }
         if name == "expect" {
             if std.text.ascii_lower_str(value) != "100-continue" { fail invalid() }
             expect_continue = true
@@ -107,7 +126,11 @@ priv fn parse(text: str, move rest: std.bytes.Bytes) -> Head fails { std.sys.IoE
             length = .Some(n)
         }
         if name == "connection" || name == "proxy-connection" {
-            for token in value.split(",") { skip.push(std.text.ascii_lower_str(token.trim())) }
+            for token in value.split(",") {
+                let key = std.text.ascii_lower_str(token.trim())
+                if name == "connection" && key == "upgrade" { connection_upgrade = true }
+                skip.push(key)
+            }
         }
         if !reserved(name) { headers.push(Header { name, value }) }
     }
@@ -116,12 +139,28 @@ priv fn parse(text: str, move rest: std.bytes.Bytes) -> Head fails { std.sys.IoE
         if !skip.contains(h.name) { kept.push(h.clone()) }
     }
     if chunked && length is .Some(_) { fail invalid() }
-    Head { line: lines[0].clone(), headers: kept, length, rest, chunked, expect_continue, authorization,
+    if !connection_upgrade { upgrade = "" }
+    Head { line: lines[0].clone(), headers: kept, length, rest, chunked, expect_continue, authorization, upgrade, announced,
         close: skip.contains("close"), keep_alive: skip.contains("keep-alive") }
 }
 
-priv fn read_head(fd: std.os.Fd) -> Head needs { std.sys.Net } fails { std.sys.IoError } {
-    read_head_from(fd, std.bytes.Bytes.new())?
+priv fn final_head(fd: std.os.Fd) -> Head needs { std.sys.Net } fails { std.sys.IoError } {
+    let pending = std.bytes.Bytes.new()
+    for _i in 0..16 {
+        let h = read_head_from(fd, pending)?
+        let status = status_code(h)?
+        if status >= 200 || status == 101 { return h }
+        pending = h.rest
+    }
+    fail invalid()
+}
+
+priv fn status_code(h: Head) -> u16 fails { std.sys.IoError } {
+    let line = h.line.split(" ")
+    if line.len() < 2 || (line[0] != "HTTP/1.1" && line[0] != "HTTP/1.0") { fail invalid() }
+    let code = std.num.parse_u16(line[1]) ?? 0
+    if code < 100 || code > 599 { fail invalid() }
+    code
 }
 
 priv fn read_head_from(fd: std.os.Fd, initial: std.bytes.Bytes) -> Head needs { std.sys.Net } fails { std.sys.IoError } {

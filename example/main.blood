@@ -4,6 +4,7 @@ priv layer Demo: proxy.Hooks needs { std.sys.Stdio } {
     fn request(mut req: proxy.Request, mut ctx: proxy.Context) -> Option<proxy.Response> {
         ctx.user_data = "yes"
         if req.path == "/blocked" { return .Some(proxy.text_response(403, "blocked")) }
+        req.stream_response = req.path == "/stream" || !req.upgrade.is_empty() || proxy.header(req.headers, "Accept") == "text/event-stream"
         req.headers.push(proxy.Header { name: "X-Request-Hook", value: "yes" })
         .None
     }

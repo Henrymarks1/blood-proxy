@@ -10,12 +10,15 @@ pub struct Request {
     pub body: std.bytes.Bytes
     pub keep_accept_encoding: bool = false
     pub trailers: Vec<Header> = []
+    pub upgrade: str = ""
+    pub stream_response: bool = false
 }
 pub struct Response {
     pub status: u16
     pub headers: Vec<Header>
     pub body: std.bytes.Bytes
     pub head_length: Option<u64> = .None
+    pub streaming: bool = false
     pub trailers: Vec<Header> = []
 }
 pub enum ConnectAction { Accept, Reject, Redirect { target: Destination }, Hijack, ProxyAuthHijack }

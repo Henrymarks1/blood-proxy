@@ -78,11 +78,18 @@ priv fn serve(client: std.os.Fd, mut ctx: Context, mut ev: Event, mut pending: s
         return
     }
     let req = request(line, h.headers)?
+    req.upgrade = h.upgrade.clone()
     again = again && !h.close && (line[2] == "HTTP/1.1" || h.keep_alive)
     if h.expect_continue { std.sys.Net.send(client, std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n"))? }
     req.body = body(client, h, false, mut pending, mut req.trailers)?
     let decision = Hooks.request(mut req, mut ctx)
     ctx.proxy_authorization = ""
+    if decision is .None && req.stream_response && line[2] == "HTTP/1.1" {
+        ev.outcome = "upstream_error"
+        stream(client, req, mut ctx, mut ev, pending, mut again)?
+        return
+    }
+    if !h.upgrade.is_empty() { again = false }
     let res = match decision {
         .Some(reply) => {
             ev.outcome = "synthetic"

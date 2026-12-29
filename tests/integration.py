@@ -98,6 +98,63 @@ class Chained(Harness):
 
 
 class Proxy(Harness):
+    def test_stream_headers_before_body(self):
+        self.send(f"GET http://127.0.0.1:{self.port}/stream HTTP/1.1")
+        with closing(self.origin.accept()[0]) as remote:
+            remote.settimeout(2)
+            read_until(remote, b"\r\n\r\n")
+            remote.sendall(b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\n"
+                           b"Content-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n"
+                           b"Trailer: Grpc-Status\r\n\r\n")
+            head = read_until(self.client, b"\r\n\r\n")
+            self.assertTrue(head.startswith(b"HTTP/1.1 200 "))
+            self.assertIn(b"X-Response-Hook: yes", head)
+            remote.sendall(b"d\r\ndata: ready\n\n\r\n")
+            self.assertEqual(read_until(self.client, b"\n\n\r\n"), b"d\r\ndata: ready\n\n\r\n")
+            remote.sendall(b"0\r\nGrpc-Status: 0\r\nX-Late: yes\r\n\r\n")
+            self.assertEqual(read_until(self.client, b"\r\n\r\n"), b"0\r\ngrpc-status: 0\r\nx-late: yes\r\n\r\n")
+
+    def test_stream_large(self):
+        self.send(f"GET http://127.0.0.1:{self.port}/stream HTTP/1.1")
+        with closing(self.origin.accept()[0]) as remote, ThreadPoolExecutor(1) as pool:
+            remote.settimeout(5)
+            read_until(remote, b"\r\n\r\n")
+            length = 9 * 1024 * 1024
+            remote.sendall(f"HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n".encode())
+            self.assertIn(b"200 ", read_until(self.client, b"\r\n\r\n"))
+            sender = pool.submit(remote.sendall, b"x" * length)
+            received = 0
+            while received < length:
+                data = self.client.recv(65536)
+                self.assertTrue(data)
+                self.assertEqual(data, b"x" * len(data))
+                received += len(data)
+            sender.result()
+
+    def test_upgrade(self):
+        self.send(f"GET http://127.0.0.1:{self.port}/chat HTTP/1.1\r\n"
+                  "Connection: keep-alive, Upgrade\r\nUpgrade: tcp", b"early")
+        with closing(self.origin.accept()[0]) as remote:
+            remote.settimeout(2)
+            head = read_until(remote, b"\r\n\r\n")
+            self.assertIn(b"Connection: Upgrade\r\nUpgrade: tcp", head)
+            remote.sendall(b"HTTP/1.1 101 Switching Protocols\r\nConnection: keep-alive, Upgrade\r\n"
+                           b"Upgrade: TCP\r\n\r\nfirst")
+            self.assertIn(b"101 Switching Protocols", read_until(self.client, b"first"))
+            self.assertEqual(read_until(remote, b"early"), b"early")
+            self.client.shutdown(socket.SHUT_WR)
+            self.assertEqual(remote.recv(32), b"")
+            remote.sendall(b"last")
+            self.assertEqual(read_until(self.client, b"last"), b"last")
+
+    def test_bad_upgrade(self):
+        self.send(f"GET http://127.0.0.1:{self.port}/chat HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: tcp")
+        with closing(self.origin.accept()[0]) as remote:
+            remote.settimeout(2)
+            read_until(remote, b"\r\n\r\n")
+            remote.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: tcp\r\n\r\n")
+            self.assertIn(b"502 ", self.client.recv(1024))
+
     def test_http_while_tunnel_open(self):
         self.send(f"CONNECT 127.0.0.1:{self.port} HTTP/1.1")
         with closing(self.origin.accept()[0]) as remote:
